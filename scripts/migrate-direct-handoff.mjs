@@ -203,6 +203,12 @@ const HANDOFF_SNIPPETS_BY_RULE = {
   - **Request Changes**：使用**单次** Linear API 更新移除 \`!review\` 并添加 \`!implement\`。
   - **需人工裁决**：保留 \`!review\` 并将状态设为 \`Blocked\`。
 `,
+  "parent-acceptance": `
+## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
+- **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）。
+- 验收通过且满足关单条件时：写回验收结论并将父单设为 \`Done\`，然后立即结束 Turn。
+- **防静默卡住**：若发现未关单缺口、需补单或需人工介入而无法关单，写明缺口与恢复条件后**必须将父单状态设为 \`Blocked\`**（自动触发钉钉提醒），**严禁**将父单静默留在 \`In Progress\`，然后立即结束 Turn。
+`,
 };
 
 const MARKER = "## 阶段交接（直连无分流，已移除 !running / !finished";
