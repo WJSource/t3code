@@ -1,10 +1,14 @@
 import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { useEffect, useState } from "react";
 import { useNavigate } from "@tanstack/react-router";
 import { ExternalLinkIcon, PlayIcon, RefreshCwIcon, SaveIcon, ZapIcon } from "lucide-react";
 
+import { environmentCatalog } from "../../connection/catalog";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { primaryEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { environmentSession } from "../../state/session";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 
@@ -64,12 +68,65 @@ interface AutomationsResponse {
   readonly automationsDir: string;
 }
 
-const fetchAutomations = async (): Promise<AutomationsResponse> => {
-  const res = await fetch("/v1/automations");
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+interface ResolvedAutomationsTarget {
+  readonly baseUrl: string;
+  readonly environmentId: EnvironmentId | null;
+  readonly data: AutomationsResponse;
+}
+
+const stripTrailingSlash = (url: string): string => url.replace(/\/+$/u, "");
+
+const tryFetchAutomations = async (baseUrl: string): Promise<AutomationsResponse | null> => {
+  try {
+    const res = await fetch(`${baseUrl}/v1/automations`);
+    if (!res.ok) return null;
+    const ct = res.headers.get("content-type") ?? "";
+    if (!ct.includes("application/json")) return null;
+    const json = (await res.json()) as Partial<AutomationsResponse>;
+    if (!Array.isArray(json.rules) || !Array.isArray(json.runs)) return null;
+    return json as AutomationsResponse;
+  } catch {
+    return null;
   }
-  return (await res.json()) as AutomationsResponse;
+};
+
+const resolveAutomationsTarget = async (
+  primaryEnvironmentId: EnvironmentId | null,
+): Promise<ResolvedAutomationsTarget> => {
+  const candidates: Array<{ baseUrl: string; environmentId: EnvironmentId | null }> = [];
+  const entries = appAtomRegistry.get(environmentCatalog.catalogValueAtom).entries;
+
+  // Prefer connected remote environments (e.g. standalone receiver server on :3873)
+  // before falling back to the primary local environment or relative same-origin.
+  for (const [environmentId, entry] of entries) {
+    if (entry.target._tag === "PrimaryConnectionTarget") continue;
+    const conn = appAtomRegistry.get(environmentSession.preparedConnectionValueAtom(environmentId));
+    if (conn._tag === "Some" && conn.value.httpBaseUrl) {
+      candidates.push({ baseUrl: stripTrailingSlash(conn.value.httpBaseUrl), environmentId });
+    }
+  }
+  for (const [environmentId, entry] of entries) {
+    if (entry.target._tag !== "PrimaryConnectionTarget") continue;
+    const conn = appAtomRegistry.get(environmentSession.preparedConnectionValueAtom(environmentId));
+    if (conn._tag === "Some" && conn.value.httpBaseUrl) {
+      candidates.push({ baseUrl: stripTrailingSlash(conn.value.httpBaseUrl), environmentId });
+    }
+  }
+  candidates.push({ baseUrl: "", environmentId: primaryEnvironmentId });
+
+  let fallback: ResolvedAutomationsTarget | null = null;
+  for (const candidate of candidates) {
+    const data = await tryFetchAutomations(candidate.baseUrl);
+    if (!data) continue;
+    if (data.rules.length > 0) {
+      return { baseUrl: candidate.baseUrl, environmentId: candidate.environmentId, data };
+    }
+    if (!fallback) {
+      fallback = { baseUrl: candidate.baseUrl, environmentId: candidate.environmentId, data };
+    }
+  }
+  if (fallback) return fallback;
+  throw new Error("Unable to reach /v1/automations on any connected environment.");
 };
 
 const buildDrafts = (rules: ReadonlyArray<AutomationRule>) => {
@@ -89,6 +146,8 @@ export function AutomationsPage() {
   const gt = useGT();
   const navigate = useNavigate();
   const primaryEnvironmentId = useAtomValue(primaryEnvironmentIdAtom);
+  const [apiBaseUrl, setApiBaseUrl] = useState("");
+  const [targetEnvironmentId, setTargetEnvironmentId] = useState<EnvironmentId | null>(null);
   const [data, setData] = useState<AutomationsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -100,9 +159,11 @@ export function AutomationsPage() {
     setLoading(true);
     setError(null);
     try {
-      const json = await fetchAutomations();
-      setData(json);
-      setDrafts(buildDrafts(json.rules));
+      const resolved = await resolveAutomationsTarget(primaryEnvironmentId);
+      setApiBaseUrl(resolved.baseUrl);
+      setTargetEnvironmentId(resolved.environmentId);
+      setData(resolved.data);
+      setDrafts(buildDrafts(resolved.data.rules));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -113,11 +174,13 @@ export function AutomationsPage() {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loads external receiver rules and recent runs from /v1/automations on mount
   useEffect(() => {
     let cancelled = false;
-    void fetchAutomations()
-      .then((json) => {
+    void resolveAutomationsTarget(primaryEnvironmentId)
+      .then((resolved) => {
         if (cancelled) return;
-        setData(json);
-        setDrafts(buildDrafts(json.rules));
+        setApiBaseUrl(resolved.baseUrl);
+        setTargetEnvironmentId(resolved.environmentId);
+        setData(resolved.data);
+        setDrafts(buildDrafts(resolved.data.rules));
         setError(null);
       })
       .catch((err) => {
@@ -130,11 +193,11 @@ export function AutomationsPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [primaryEnvironmentId]);
 
   const toggleRule = async (rule: AutomationRule) => {
     setStatusMsg(null);
-    const res = await fetch(`/v1/automations/${encodeURIComponent(rule.id)}`, {
+    const res = await fetch(`${apiBaseUrl}/v1/automations/${encodeURIComponent(rule.id)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: !rule.enabled }),
@@ -151,7 +214,7 @@ export function AutomationsPage() {
     const draft = drafts[ruleId];
     if (!draft) return;
     setStatusMsg(null);
-    const res = await fetch(`/v1/automations/${encodeURIComponent(ruleId)}`, {
+    const res = await fetch(`${apiBaseUrl}/v1/automations/${encodeURIComponent(ruleId)}`, {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ provider: draft.provider, model: draft.model }),
@@ -167,7 +230,7 @@ export function AutomationsPage() {
   const runRuleNow = async (ruleId: string) => {
     setStatusMsg(null);
     const issueKey = (issueInputs[ruleId] ?? "").trim();
-    const res = await fetch(`/v1/automations/${encodeURIComponent(ruleId)}/run`, {
+    const res = await fetch(`${apiBaseUrl}/v1/automations/${encodeURIComponent(ruleId)}/run`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(issueKey ? { issueKey } : {}),
@@ -182,7 +245,7 @@ export function AutomationsPage() {
 
   const reconcileNow = async () => {
     setStatusMsg(null);
-    const res = await fetch("/v1/automations/reconcile", { method: "POST" });
+    const res = await fetch(`${apiBaseUrl}/v1/automations/reconcile`, { method: "POST" });
     if (!res.ok) {
       setError(gt`Reconcile failed: HTTP ${res.status}`);
       return;
@@ -443,7 +506,7 @@ export function AutomationsPage() {
                       {run.summary}
                     </td>
                     <td className="px-3 py-2">
-                      {run.threadId && primaryEnvironmentId ? (
+                      {run.threadId && (targetEnvironmentId ?? primaryEnvironmentId) ? (
                         <Button
                           size="sm"
                           variant="outline"
@@ -451,7 +514,7 @@ export function AutomationsPage() {
                             void navigate({
                               to: "/$environmentId/$threadId",
                               params: {
-                                environmentId: primaryEnvironmentId,
+                                environmentId: (targetEnvironmentId ?? primaryEnvironmentId)!,
                                 threadId: run.threadId!,
                               },
                             })

@@ -10,8 +10,16 @@ import type { ReceiverRulePatch } from "./types.ts";
 const JsonUnknownSchema = Schema.fromJsonString(Schema.Unknown);
 const decodeJsonUnknown = Schema.decodeEffect(JsonUnknownSchema);
 
+const CORS_HEADERS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, PATCH, OPTIONS",
+  "access-control-allow-headers": "content-type, authorization",
+} as const;
+
 const jsonResponse = (status: number, body: unknown) =>
-  HttpServerResponse.jsonUnsafe(body, { status });
+  HttpServerResponse.jsonUnsafe(body, { status, headers: CORS_HEADERS });
+
+const optionsOk = Effect.succeed(HttpServerResponse.empty({ status: 204, headers: CORS_HEADERS }));
 
 const readHeaders = (
   request: HttpServerRequest.HttpServerRequest,
@@ -82,6 +90,11 @@ export const layer = Layer.mergeAll(
       return jsonResponse(res.status, res.body);
     }),
   ),
+
+  HttpRouter.add("OPTIONS", "/v1/automations", optionsOk),
+  HttpRouter.add("OPTIONS", "/v1/automations/:id", optionsOk),
+  HttpRouter.add("OPTIONS", "/v1/automations/:id/run", optionsOk),
+  HttpRouter.add("OPTIONS", "/v1/automations/reconcile", optionsOk),
 
   HttpRouter.add(
     "GET",
