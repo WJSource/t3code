@@ -143,6 +143,18 @@ const renderBranchName = (template: string | undefined, issueKey: string): strin
   return template.replaceAll("{{issue_key_lower}}", lower).replaceAll("{{issue_key}}", issueKey);
 };
 
+const resolveUniqueBranchName = (localPath: string, baseBranch: string, runId: string): string => {
+  const check = NodeChildProcess.spawnSync(
+    "git",
+    ["-C", localPath, "show-ref", "--verify", "--quiet", `refs/heads/${baseBranch}`],
+    { timeout: 10_000 },
+  );
+  if (check.status === 0) {
+    return `${baseBranch}-${runId.slice(0, 6)}`;
+  }
+  return baseBranch;
+};
+
 const decodeJsonRecordEffect = Schema.decodeEffect(JsonRecordSchema);
 const decodeJsonRecord = (raw: string) => decodeJsonRecordEffect(raw).pipe(Effect.option);
 
@@ -163,8 +175,37 @@ const make = Effect.gen(function* () {
   const semaphore = yield* Semaphore.make(MAX_CONCURRENCY);
   const seenIdem = new Map<string, { readonly ts: number; readonly runId: string }>();
   const cloudFallbackUntil = new Map<string, number>();
+  const failureBackoff = new Map<string, { readonly count: number; readonly until: number }>();
   const scheduleLastRun = new Map<string, number>();
   let runningCount = 0;
+
+  const FAILURE_BACKOFF_MS = 30 * 60 * 1000;
+
+  const recordRuleFailure = (ruleId: string, issueKey: string, now: number): number => {
+    const key = `${ruleId}:${issueKey}`;
+    const prev = failureBackoff.get(key);
+    const count = (prev && prev.until > now ? prev.count : 0) + 1;
+    failureBackoff.set(key, {
+      count,
+      until: count >= 2 ? now + FAILURE_BACKOFF_MS : now + 5 * 60 * 1000,
+    });
+    return count;
+  };
+
+  const clearRuleFailure = (ruleId: string, issueKey: string | undefined): void => {
+    if (!issueKey) return;
+    failureBackoff.delete(`${ruleId}:${issueKey}`);
+  };
+
+  const isInFailureBackoff = (ruleId: string, issueKey: string, now: number): boolean => {
+    const entry = failureBackoff.get(`${ruleId}:${issueKey}`);
+    if (!entry) return false;
+    if (entry.until <= now) {
+      failureBackoff.delete(`${ruleId}:${issueKey}`);
+      return false;
+    }
+    return entry.count >= 2;
+  };
 
   const checkOrRecordIdem = (key: string, runId: string, now: number): string | null => {
     for (const [k, v] of seenIdem) {
@@ -225,8 +266,9 @@ const make = Effect.gen(function* () {
     const onFailure = action.on_failure;
     if (!onFailure || !linearAuth || !issueKey) return;
 
+    const now = yield* Clock.currentTimeMillis;
+    const failCount = recordRuleFailure(rule.id, issueKey, now);
     if (onFailure.fallback_cloud) {
-      const now = yield* Clock.currentTimeMillis;
       markCloudFallback(rule.id, issueKey, now);
     }
     if (onFailure.remove_label) {
@@ -250,13 +292,15 @@ const make = Effect.gen(function* () {
         catch: (cause) => new ReceiverOperationError({ cause }),
       }).pipe(Effect.ignore);
     }
-    const commentBody = onFailure.comment
-      ? onFailure.comment.replaceAll("{{reason}}", reason).replaceAll("{{rule}}", rule.id)
-      : `【T3 Code 本地执行失败】规则 \`${rule.id}\`：${reason}`;
-    yield* Effect.tryPromise({
-      try: () => commentOnLinearIssue(linearAuth, issueKey, commentBody),
-      catch: (cause) => new ReceiverOperationError({ cause }),
-    }).pipe(Effect.ignore);
+    if (failCount <= 2) {
+      const commentBody = onFailure.comment
+        ? onFailure.comment.replaceAll("{{reason}}", reason).replaceAll("{{rule}}", rule.id)
+        : `【T3 Code 本地执行失败】规则 \`${rule.id}\`：${reason}`;
+      yield* Effect.tryPromise({
+        try: () => commentOnLinearIssue(linearAuth, issueKey, commentBody),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+    }
   });
 
   const runRule = Effect.fn("ReceiverService.runRule")(function* (
@@ -343,10 +387,11 @@ const make = Effect.gen(function* () {
       projectTitle = resolvedRepo.gitlab_path;
 
       if (action.workspace === "worktree" && issueKey) {
+        const baseBranch = renderBranchName(action.branch_template, issueKey);
         workspaceStrategy = {
           type: "worktree",
           baseRef: action.base_ref ?? `origin/${resolvedRepo.default_branch ?? "master"}`,
-          branch: renderBranchName(action.branch_template, issueKey),
+          branch: resolveUniqueBranchName(workspaceRoot, baseBranch, runId),
           startFromOrigin: true,
         };
       }
@@ -484,6 +529,9 @@ const make = Effect.gen(function* () {
       };
       appendRunRecord(storePaths, finishedRecord);
 
+      if (succeeded) {
+        clearRuleFailure(rule.id, issueKey);
+      }
       if (succeeded && action.on_success?.enqueue_rule) {
         const nextRule = loadRulesFromDisk(storePaths).find(
           (r) => r.id === action.on_success?.enqueue_rule && r.enabled,
@@ -585,6 +633,7 @@ const make = Effect.gen(function* () {
         ) {
           continue;
         }
+        if (isInFailureBackoff(rule.id, issue.identifier, now)) continue;
         const idemKey = `${rule.id}:${synthEvent.idempotencyKey}`;
         const runId = NodeCrypto.randomUUID();
         if (checkOrRecordIdem(idemKey, runId, now)) continue;
