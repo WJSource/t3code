@@ -67,7 +67,7 @@ import {
 const IDEM_TTL_MS = 10 * 60 * 1000;
 const FALLBACK_TTL_MS = 15 * 60 * 1000;
 const RECONCILE_INTERVAL = Duration.minutes(2);
-const MAX_CONCURRENCY = 2;
+const MAX_CONCURRENCY = 4;
 
 const JsonRecordSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 
@@ -176,6 +176,7 @@ const make = Effect.gen(function* () {
   const seenIdem = new Map<string, { readonly ts: number; readonly runId: string }>();
   const cloudFallbackUntil = new Map<string, number>();
   const failureBackoff = new Map<string, { readonly count: number; readonly until: number }>();
+  const inFlightIssueRules = new Set<string>();
   const scheduleLastRun = new Map<string, number>();
   let runningCount = 0;
 
@@ -446,6 +447,11 @@ const make = Effect.gen(function* () {
     };
     appendRunRecord(storePaths, queuedRecord);
 
+    const inFlightKey = issueKey ? `${rule.id}:${issueKey}` : null;
+    if (inFlightKey) {
+      inFlightIssueRules.add(inFlightKey);
+    }
+
     const executeThread = Effect.gen(function* () {
       runningCount += 1;
       const projectId = yield* resolveOrBootstrapProject(workspaceRoot, projectTitle);
@@ -566,6 +572,9 @@ const make = Effect.gen(function* () {
       ),
       Effect.ensuring(
         Effect.sync(() => {
+          if (inFlightKey) {
+            inFlightIssueRules.delete(inFlightKey);
+          }
           runningCount = Math.max(0, runningCount - 1);
         }),
       ),
@@ -587,6 +596,8 @@ const make = Effect.gen(function* () {
     for (const event of events) {
       for (const rule of rules) {
         if (!matchRule(rule, event)) continue;
+        const issueKey = event.issue?.identifier ?? event.gitlab?.issueKey;
+        if (issueKey && inFlightIssueRules.has(`${rule.id}:${issueKey}`)) continue;
         const idemKey = `${rule.id}:${event.idempotencyKey}`;
         const runId = NodeCrypto.randomUUID();
         const existing = checkOrRecordIdem(idemKey, runId, now);
@@ -634,6 +645,7 @@ const make = Effect.gen(function* () {
           continue;
         }
         if (isInFailureBackoff(rule.id, issue.identifier, now)) continue;
+        if (inFlightIssueRules.has(`${rule.id}:${issue.identifier}`)) continue;
         const idemKey = `${rule.id}:${synthEvent.idempotencyKey}`;
         const runId = NodeCrypto.randomUUID();
         if (checkOrRecordIdem(idemKey, runId, now)) continue;
