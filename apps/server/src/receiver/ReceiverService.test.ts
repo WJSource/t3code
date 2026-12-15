@@ -13,8 +13,10 @@ import {
   verifyLinearSignature,
 } from "./matcher.ts";
 import {
+  buildSkillInjectionBlock,
   ensureRuleStoreDirs,
   loadRulesFromDisk,
+  resolveActionSkills,
   resolveRuleStorePaths,
   updateRuleOnDisk,
 } from "./ruleStore.ts";
@@ -191,5 +193,60 @@ action:
     expect(() => updateRuleOnDisk(paths, "implement-local", { provider: "claudeAgent" })).toThrow(
       /disallowed/,
     );
+  });
+
+  it("resolves YAML skills + deliver-type labels and inlines local SKILL.md with priority", () => {
+    const base = makeTempBase();
+    const paths = resolveRuleStorePaths(base);
+    ensureRuleStoreDirs(paths);
+
+    const repoDir = NodePath.join(base, "repo");
+    const fakeHome = NodePath.join(base, "home");
+    NodeFS.mkdirSync(NodePath.join(repoDir, ".agents", "skills", "game-feature"), {
+      recursive: true,
+    });
+    NodeFS.mkdirSync(NodePath.join(paths.skillsDir, "work-breakdown"), { recursive: true });
+    NodeFS.mkdirSync(NodePath.join(fakeHome, ".agents", "skills", "game-feature"), {
+      recursive: true,
+    });
+    NodeFS.writeFileSync(
+      NodePath.join(repoDir, ".agents", "skills", "game-feature", "SKILL.md"),
+      "# Repo game-feature skill",
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(fakeHome, ".agents", "skills", "game-feature", "SKILL.md"),
+      "# Home fallback skill",
+      "utf8",
+    );
+    NodeFS.writeFileSync(
+      NodePath.join(paths.skillsDir, "work-breakdown", "SKILL.md"),
+      "# Automations work-breakdown skill",
+      "utf8",
+    );
+
+    const skills = resolveActionSkills(
+      {
+        type: "thread",
+        provider: "devin-acp",
+        model: "swe-2-1-medium",
+        workspace: "readonly_repo",
+        prompt_file: "prompts/local_plan.md",
+        skills: ["work-breakdown", "game-feature"],
+        skill_from_deliver_type: true,
+      },
+      ["!plan", "!running", "!milestone-auto", "!game-feature"],
+    );
+    expect(skills).toEqual(["game-feature", "work-breakdown"]);
+
+    const devinBlock = buildSkillInjectionBlock(skills, "devin-acp", paths, repoDir, fakeHome);
+    expect(devinBlock).toContain("skill_invoke");
+    expect(devinBlock).toContain("# Repo game-feature skill");
+    expect(devinBlock).not.toContain("# Home fallback skill");
+    expect(devinBlock).toContain("# Automations work-breakdown skill");
+
+    const codexBlock = buildSkillInjectionBlock(skills, "codex", paths, repoDir, fakeHome);
+    expect(codexBlock).not.toContain("skill_invoke");
+    expect(codexBlock).toContain("# Repo game-feature skill");
   });
 });

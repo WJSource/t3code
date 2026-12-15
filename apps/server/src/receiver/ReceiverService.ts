@@ -43,12 +43,14 @@ import {
 } from "./matcher.ts";
 import {
   appendRunRecord,
+  buildSkillInjectionBlock,
   ensureRuleStoreDirs,
   loadReposConfigFromDisk,
   loadRulesFromDisk,
   loadSecretsFromDisk,
   readPromptFile,
   readRecentRuns,
+  resolveActionSkills,
   resolveRuleStorePaths,
   updateRuleOnDisk,
 } from "./ruleStore.ts";
@@ -355,19 +357,33 @@ const make = Effect.gen(function* () {
       catch: (cause) => new ReceiverOperationError({ cause }),
     }).pipe(Effect.orElseSucceed(() => `Execute automation rule ${rule.id} (${rule.name}).`));
 
+    const resolvedSkills = resolveActionSkills(action, event.issue?.labels ?? []);
+    const skillBlock = buildSkillInjectionBlock(
+      resolvedSkills,
+      action.provider,
+      storePaths,
+      workspaceRoot,
+    );
+
     const ctxLines = [
       `规则 ID：${rule.id}`,
       `触发来源：${event.source}:${event.eventType}`,
       ...(issueKey ? [`工单标识：${issueKey}`] : []),
       ...(event.issue?.title ? [`工单标题：${event.issue.title}`] : []),
       ...(event.issue?.url ? [`工单链接：${event.issue.url}`] : []),
+      ...(resolvedSkills.length > 0 ? [`指定 Skills：${resolvedSkills.join(", ")}`] : []),
       ...(resolvedRepo ? [`目标 GitLab 仓库：${resolvedRepo.gitlab_path}`] : []),
       ...(action.workspace === "readonly_repo"
         ? [`本地只读仓库路径：${workspaceRoot}（请只读检查，严禁重新 git clone 或修改工作区）`]
         : []),
       "请严格按以上指令执行并输出简短结果摘要。",
     ];
-    const fullPrompt = `${promptBody}\n\n---\n\n${ctxLines.join("\n")}`;
+    const fullPrompt = [
+      ...(skillBlock ? [skillBlock, "---"] : []),
+      promptBody,
+      "---",
+      ctxLines.join("\n"),
+    ].join("\n\n");
 
     const queuedRecord: ReceiverRunRecord = {
       runId,

@@ -59,6 +59,8 @@ export interface ReceiverThreadAction {
   readonly base_ref?: string;
   readonly branch_template?: string;
   readonly prompt_file: string;
+  readonly skills?: ReadonlyArray<string>;
+  readonly skill_from_deliver_type?: boolean;
   readonly tool_overrides?: ThreadToolOverrides;
   readonly timeout_s?: number;
   readonly on_success?: { readonly enqueue_rule?: string };
@@ -152,6 +154,8 @@ export interface ReceiverRulePatch {
   readonly model?: string;
   readonly workspace?: "worktree" | "readonly_repo" | "workspace";
   readonly timeout_s?: number;
+  readonly skills?: ReadonlyArray<string>;
+  readonly skill_from_deliver_type?: boolean;
 }
 
 export const isDisallowedProvider = (provider: string): boolean =>

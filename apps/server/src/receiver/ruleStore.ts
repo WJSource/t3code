@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- receiver external YAML/JSON rule store on disk
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as YAML from "yaml";
 import {
@@ -8,6 +9,7 @@ import {
   type ReceiverRule,
   type ReceiverRulePatch,
   type ReceiverRunRecord,
+  type ReceiverThreadAction,
 } from "./types.ts";
 
 const DEFAULT_REPOS_CONFIG: ReceiverReposConfig = {
@@ -29,6 +31,7 @@ export interface RuleStorePaths {
   readonly automationsDir: string;
   readonly rulesDir: string;
   readonly promptsDir: string;
+  readonly skillsDir: string;
   readonly reposFile: string;
   readonly runsFile: string;
   readonly secretsFile: string;
@@ -41,6 +44,7 @@ export const resolveRuleStorePaths = (baseDir: string): RuleStorePaths => {
     automationsDir,
     rulesDir: NodePath.join(automationsDir, "rules"),
     promptsDir: NodePath.join(automationsDir, "prompts"),
+    skillsDir: NodePath.join(automationsDir, "skills"),
     reposFile: NodePath.join(automationsDir, "repos.yaml"),
     runsFile: NodePath.join(automationsDir, "runs.jsonl"),
     secretsFile: NodePath.join(automationsDir, "secrets.json"),
@@ -51,6 +55,7 @@ export const resolveRuleStorePaths = (baseDir: string): RuleStorePaths => {
 export const ensureRuleStoreDirs = (paths: RuleStorePaths): void => {
   NodeFS.mkdirSync(paths.rulesDir, { recursive: true });
   NodeFS.mkdirSync(paths.promptsDir, { recursive: true });
+  NodeFS.mkdirSync(paths.skillsDir, { recursive: true });
   NodeFS.mkdirSync(paths.defaultWorkspaceDir, { recursive: true });
 };
 
@@ -113,6 +118,10 @@ export const updateRuleOnDisk = (
             ...(patch.model !== undefined ? { model: patch.model } : {}),
             ...(patch.workspace !== undefined ? { workspace: patch.workspace } : {}),
             ...(patch.timeout_s !== undefined ? { timeout_s: patch.timeout_s } : {}),
+            ...(patch.skills !== undefined ? { skills: patch.skills } : {}),
+            ...(patch.skill_from_deliver_type !== undefined
+              ? { skill_from_deliver_type: patch.skill_from_deliver_type }
+              : {}),
           }
         : parsed.action;
 
@@ -194,6 +203,122 @@ export const readPromptFile = (paths: RuleStorePaths, relPath: string): string =
     ? relPath
     : NodePath.join(paths.automationsDir, relPath);
   return NodeFS.readFileSync(resolved, "utf8").trim();
+};
+
+const NON_DELIVER_TYPE_LABELS = new Set([
+  "!plan",
+  "!implement",
+  "!review",
+  "!triage",
+  "!running",
+  "!finished",
+  "!devin",
+  "!human",
+  "!local-swe21",
+  "!milestone-auto",
+  "!accepted",
+  "!git-permission-denied",
+]);
+
+const MAX_INLINE_SKILL_CHARS = 24_000;
+
+const sanitizeSkillName = (raw: string): string | null => {
+  const trimmed = raw.trim().replace(/^!/u, "");
+  if (!trimmed || trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("..")) {
+    return null;
+  }
+  return trimmed;
+};
+
+export const resolveActionSkills = (
+  action: ReceiverThreadAction,
+  issueLabels: ReadonlyArray<string>,
+): ReadonlyArray<string> => {
+  const seen = new Set<string>();
+  const out: Array<string> = [];
+  const push = (raw: string) => {
+    const clean = sanitizeSkillName(raw);
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+
+  if (action.skill_from_deliver_type) {
+    for (const label of issueLabels) {
+      const normalized = label.trim();
+      if (!normalized.startsWith("!") || NON_DELIVER_TYPE_LABELS.has(normalized)) continue;
+      push(normalized);
+    }
+  }
+  for (const skill of action.skills ?? []) {
+    push(skill);
+  }
+  return out;
+};
+
+export interface LoadedSkillFile {
+  readonly name: string;
+  readonly path: string;
+  readonly content: string;
+}
+
+export const readSkillMarkdown = (
+  paths: RuleStorePaths,
+  skillName: string,
+  workspaceRoot: string,
+  homeDir = NodeOS.homedir(),
+): LoadedSkillFile | null => {
+  const clean = sanitizeSkillName(skillName);
+  if (!clean) return null;
+  const candidates = [
+    NodePath.join(workspaceRoot, ".agents", "skills", clean, "SKILL.md"),
+    NodePath.join(workspaceRoot, ".devin", "skills", clean, "SKILL.md"),
+    NodePath.join(paths.skillsDir, clean, "SKILL.md"),
+    NodePath.join(homeDir, ".agents", "skills", clean, "SKILL.md"),
+    NodePath.join(homeDir, ".codex", "skills", clean, "SKILL.md"),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (!NodeFS.existsSync(candidate)) continue;
+      const raw = NodeFS.readFileSync(candidate, "utf8").trim();
+      if (!raw) continue;
+      const content =
+        raw.length > MAX_INLINE_SKILL_CHARS
+          ? `${raw.slice(0, MAX_INLINE_SKILL_CHARS)}\n\n...(truncated)`
+          : raw;
+      return { name: clean, path: candidate, content };
+    } catch {
+      // Try next candidate path.
+    }
+  }
+  return null;
+};
+
+export const buildSkillInjectionBlock = (
+  skillNames: ReadonlyArray<string>,
+  provider: string,
+  paths: RuleStorePaths,
+  workspaceRoot: string,
+  homeDir = NodeOS.homedir(),
+): string => {
+  if (skillNames.length === 0) return "";
+  const formattedList = skillNames.map((name) => `\`${name}\``).join("、");
+  const isDevinProvider = provider.toLowerCase().includes("devin");
+  const lines: Array<string> = [
+    isDevinProvider
+      ? `【指定 Skill（强制）】开始执行前，必须先通过 \`skill_invoke\` 调用以下 Skill 并严格遵循：${formattedList}（若下方已内联对应本地 \`SKILL.md\` 正文，一并遵循）。`
+      : `【指定 Skill（强制）】本任务必须严格遵循以下 Skill 规范：${formattedList}。`,
+  ];
+
+  const loaded: Array<LoadedSkillFile> = [];
+  for (const name of skillNames) {
+    const file = readSkillMarkdown(paths, name, workspaceRoot, homeDir);
+    if (file) loaded.push(file);
+  }
+  for (const skill of loaded) {
+    lines.push("", `### Skill: ${skill.name} (${skill.path})`, "", skill.content);
+  }
+  return lines.join("\n");
 };
 
 export const appendRunRecord = (paths: RuleStorePaths, record: ReceiverRunRecord): void => {
