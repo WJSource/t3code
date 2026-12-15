@@ -240,6 +240,59 @@ export const updateLinearIssueLabels = async (
   return true;
 };
 
+export const updateLinearIssueStateAndLabels = async (
+  authHeader: string,
+  issueRef: string,
+  ops: {
+    readonly stateName?: string;
+    readonly addLabels?: ReadonlyArray<string>;
+    readonly removeLabels?: ReadonlyArray<string>;
+  },
+): Promise<boolean> => {
+  const info = await fetchLinearIssue(authHeader, issueRef);
+  if (!info || info.archived) return false;
+  const input: Record<string, unknown> = {};
+  if (ops.stateName) {
+    const targetId = info.stateIds[ops.stateName];
+    if (targetId && info.issue.stateName !== ops.stateName) {
+      input.stateId = targetId;
+    }
+  }
+  if (
+    (ops.addLabels && ops.addLabels.length > 0) ||
+    (ops.removeLabels && ops.removeLabels.length > 0)
+  ) {
+    const nextIds = new Set(Object.values(info.labelIds));
+    for (const rm of ops.removeLabels ?? []) {
+      const id = info.labelIds[rm];
+      if (id) nextIds.delete(id);
+    }
+    for (const add of ops.addLabels ?? []) {
+      const existing = info.labelIds[add];
+      if (existing) {
+        nextIds.add(existing);
+      } else {
+        const found = await findWorkspaceLabelId(authHeader, add);
+        if (found) nextIds.add(found);
+      }
+    }
+    input.labelIds = [...nextIds];
+  }
+  if (Object.keys(input).length === 0) return true;
+  await graphql(
+    authHeader,
+    `
+      mutation UpdateIssueStateAndLabels($id: String!, $input: IssueUpdateInput!) {
+        issueUpdate(id: $id, input: $input) {
+          success
+        }
+      }
+    `,
+    { id: info.issue.id, input },
+  );
+  return true;
+};
+
 export const commentOnLinearIssue = async (
   authHeader: string,
   issueRef: string,

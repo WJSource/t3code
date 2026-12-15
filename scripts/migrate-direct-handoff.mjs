@@ -1,0 +1,221 @@
+#!/usr/bin/env node
+// Migrate T3 Code receiver rules/prompts to direct handoff (no !running/!finished, 0-model review_auto_merge).
+// Usage: node scripts/migrate-direct-handoff.mjs [--base-dir /Volumes/wjdata/t3code-server] [--dry-run]
+import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
+import * as NodePath from "node:path";
+
+const requireFromServer = NodeModule.createRequire(
+  new URL("../apps/server/package.json", import.meta.url),
+);
+const YAML = requireFromServer("yaml");
+
+const args = process.argv.slice(2);
+const dryRun = args.includes("--dry-run");
+const baseDirIdx = args.indexOf("--base-dir");
+const baseDir =
+  baseDirIdx >= 0 && args[baseDirIdx + 1]
+    ? args[baseDirIdx + 1]
+    : process.env.T3CODE_HOME || "/Volumes/wjdata/t3code-server";
+
+const automationsDir = NodePath.join(baseDir, "automations");
+const rulesDir = NodePath.join(automationsDir, "rules");
+const promptsDir = NodePath.join(automationsDir, "prompts");
+const archiveDir = NodePath.join(rulesDir, "_retired");
+
+const OBSOLETE_RULE_IDS = new Set([
+  "route-plan",
+  "route-implement",
+  "route-triage",
+  "auto-in-progress",
+]);
+
+const DIRECT_HANDOFF_RULES = new Set([
+  "delegate-plan",
+  "delegate-implement",
+  "delegate-implement-art",
+  "delegate-triage",
+  "local-review",
+]);
+
+const log = (msg) => console.log(`[migrate-direct-handoff]${dryRun ? " [dry-run]" : ""} ${msg}`);
+
+if (!NodeFS.existsSync(rulesDir)) {
+  console.error(`Rules dir not found: ${rulesDir}`);
+  process.exit(1);
+}
+
+const ruleFiles = NodeFS.readdirSync(rulesDir)
+  .filter((f) => f.endsWith(".yaml") || f.endsWith(".yml"))
+  .toSorted();
+
+for (const fileName of ruleFiles) {
+  const fullPath = NodePath.join(rulesDir, fileName);
+  const raw = NodeFS.readFileSync(fullPath, "utf8");
+  const rule = YAML.parse(raw);
+  if (!rule || typeof rule.id !== "string") continue;
+
+  if (OBSOLETE_RULE_IDS.has(rule.id)) {
+    const dest = NodePath.join(archiveDir, fileName);
+    log(`archive obsolete rule ${rule.id} -> _retired/${fileName}`);
+    if (!dryRun) {
+      NodeFS.mkdirSync(archiveDir, { recursive: true });
+      NodeFS.renameSync(fullPath, dest);
+    }
+    continue;
+  }
+
+  if (rule.id === "route-review") {
+    const updated = {
+      id: "route-review",
+      name: "评审自动合单关单（0模型）",
+      enabled: true,
+      description:
+        "监听 Linear 人工验收(!accepted)/状态变更与定时补漏，校验评审通过 + CI 绿灯后自动去 WIP、合并 MR 并关闭 Linear 工单。",
+      trigger: {
+        source: "linear",
+        events: ["label_added", "status_changed"],
+        when: {
+          state: ["Todo", "In Progress"],
+          has_labels: ["!review"],
+        },
+      },
+      action: {
+        type: "script",
+        script: "review_auto_merge",
+      },
+    };
+    log(`rewrite route-review -> 0-model script review_auto_merge (${fileName})`);
+    if (!dryRun) {
+      NodeFS.writeFileSync(fullPath, YAML.stringify(updated), "utf8");
+    }
+    continue;
+  }
+
+  if (rule.id === "dingtalk-notify") {
+    let changed = false;
+    if (rule.trigger?.when?.added_label) {
+      delete rule.trigger.when.added_label;
+      changed = true;
+    }
+    if (rule.trigger?.when?.not_labels) {
+      rule.trigger.when.not_labels = rule.trigger.when.not_labels.filter(
+        (l) => l !== "!running" && l !== "!finished",
+      );
+      if (rule.trigger.when.not_labels.length === 0) delete rule.trigger.when.not_labels;
+      changed = true;
+    }
+    if (changed) {
+      log(`update dingtalk-notify trigger (${fileName})`);
+      if (!dryRun) NodeFS.writeFileSync(fullPath, YAML.stringify(rule), "utf8");
+    }
+    continue;
+  }
+
+  if (DIRECT_HANDOFF_RULES.has(rule.id)) {
+    const when = rule.trigger?.when ?? {};
+    if (Array.isArray(when.not_labels)) {
+      when.not_labels = when.not_labels.filter((l) => l !== "!running" && l !== "!finished");
+      if (when.not_labels.length === 0) delete when.not_labels;
+    }
+    if (
+      rule.id === "delegate-implement" &&
+      rule.action?.on_success?.enqueue_rule === "local-review"
+    ) {
+      delete rule.action.on_success;
+    }
+    if (rule.id === "local-review") {
+      rule.action.on_success = { enqueue_rule: "route-review" };
+    }
+    if (rule.action?.on_failure?.remove_label === "!running") {
+      delete rule.action.on_failure.remove_label;
+    }
+    if (rule.action?.type === "thread" || rule.action?.type === "remote_target") {
+      rule.action.auto_set_in_progress = true;
+    }
+    if (rule.action?.type === "remote_target" && !rule.action.lease_ttl_s) {
+      rule.action.lease_ttl_s = 1800;
+    }
+    rule.trigger.when = when;
+    log(`update execution rule ${rule.id} (${fileName})`);
+    if (!dryRun) {
+      NodeFS.writeFileSync(fullPath, YAML.stringify(rule), "utf8");
+    }
+  }
+}
+
+const gitlabReviewRulePath = NodePath.join(rulesDir, "26-route-review-gitlab.yaml");
+const gitlabReviewRule = {
+  id: "route-review-gitlab",
+  name: "评审自动合单关单（GitLab CI 触发）",
+  enabled: true,
+  description: "监听 GitLab Pipeline 成功与 MR 评论，即时触发 0 模型 review_auto_merge 合单关单。",
+  trigger: {
+    source: "gitlab",
+    events: ["pipeline"],
+    when: {
+      gitlab_pipeline_status: "success",
+    },
+  },
+  action: {
+    type: "script",
+    script: "review_auto_merge",
+  },
+};
+log(`write GitLab CI trigger rule -> ${NodePath.basename(gitlabReviewRulePath)}`);
+if (!dryRun) {
+  NodeFS.writeFileSync(gitlabReviewRulePath, YAML.stringify(gitlabReviewRule), "utf8");
+}
+
+const HANDOFF_SNIPPETS = {
+  "delegate_plan.md": `
+## 阶段交接（直连无分流，已移除 !running / !finished）
+- 严禁再添加或依赖 \`!running\` / \`!finished\` 标签；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
+- 规划完成并写回原单评论后，使用**单次** Linear API 更新直接完成阶段交接，然后立即结束 Turn：
+  - **直接实施**：一次性移除 \`!plan\` 并添加 \`!implement\`（保留其他标签）。
+  - **拆分子单**：若工单带 \`!milestone-auto\` 或方案已确认，直接按 \`work-breakdown\` 建好子单后移除 \`!plan\`；需人工拍板时保留 \`!plan\` 并将状态设为 \`Blocked\`。
+  - **需独立调查**：写明故障现象与待查问题后，一次性移除 \`!plan\` 并添加 \`!triage\`。
+`,
+  "delegate_implement.md": `
+## 阶段交接（直连无分流，已移除 !running / !finished）
+- 严禁再添加或依赖 \`!running\` / \`!finished\` 标签；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
+- 推送分支、创建/更新 MR 并将交付摘要写回 Linear 评论后，使用**单次** Linear API 更新直接完成交接，然后**立即结束 Turn**（勿等待 CI）：
+  - **交付完成**：一次性移除 \`!implement\` 并添加 \`!review\`。
+  - **遇故障需独立调查**：写明现象与证据后，一次性移除 \`!implement\` 并添加 \`!triage\`。
+  - **需人工决策/缺权限**：写明阻塞原因并将状态设为 \`Blocked\`（保留 \`!implement\`）。
+`,
+  "delegate_triage.md": `
+## 阶段交接（直连无分流，已移除 !running / !finished）
+- 严禁再添加或依赖 \`!running\` / \`!finished\` 标签；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
+- 根因与修复方案写回 Linear 评论后，使用**单次** Linear API 更新直接交接，然后立即结束 Turn：
+  - **明确可修**：一次性移除 \`!triage\` 并添加 \`!implement\`（或需重规划则添加 \`!plan\`，若已无问题待复核则添加 \`!review\`）。
+  - **需人工处理/外部依赖**：保留 \`!triage\` 并将状态设为 \`Blocked\`。
+`,
+  "local_review.md": `
+## 阶段交接（直连无分流，已移除 !running / !finished）
+- 严禁再添加或依赖 \`!running\` / \`!finished\` 标签；T3 Code 已自动管理运行态。
+- 完成评审后在 Linear 写明清晰结论（含 \`评审结论：Approve\` 或 \`评审结论：Request Changes\`），并立即结束 Turn：
+  - **Approve**：保留 \`!review\` 标签不动，T3 Code 会自动运行 0 模型 \`route-review\` 脚本在 CI 绿灯（及需要时的 \`!accepted\`）后自动去 WIP、合并 MR 并关单。
+  - **Request Changes**：使用**单次** Linear API 更新移除 \`!review\` 并添加 \`!implement\`。
+  - **需人工裁决**：保留 \`!review\` 并将状态设为 \`Blocked\`。
+`,
+};
+
+const MARKER = "## 阶段交接（直连无分流，已移除 !running / !finished）";
+if (NodeFS.existsSync(promptsDir)) {
+  for (const [fileName, snippet] of Object.entries(HANDOFF_SNIPPETS)) {
+    const fullPath = NodePath.join(promptsDir, fileName);
+    if (!NodeFS.existsSync(fullPath)) continue;
+    const current = NodeFS.readFileSync(fullPath, "utf8");
+    if (current.includes(MARKER)) {
+      log(`prompt already migrated: ${fileName}`);
+      continue;
+    }
+    log(`append direct-handoff instructions to prompt: ${fileName}`);
+    if (!dryRun) {
+      NodeFS.writeFileSync(fullPath, `${current.trimEnd()}\n\n${snippet.trim()}\n`, "utf8");
+    }
+  }
+}
+
+log("done.");

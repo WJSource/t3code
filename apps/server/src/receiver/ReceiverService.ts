@@ -35,6 +35,7 @@ import {
   hasBlockedGitPermissionIssues,
   isParentReadyForAcceptance,
   listRecentActiveLinearIssues,
+  setLinearIssueState,
   updateLinearIssueLabels,
 } from "./linearClient.ts";
 import {
@@ -45,14 +46,18 @@ import {
   verifyLinearSignature,
 } from "./matcher.ts";
 import {
+  acquireLease,
   appendRunRecord,
   buildSkillInjectionBlock,
   ensureRuleStoreDirs,
+  hasActiveLease,
   loadReposConfigFromDisk,
   loadRulesFromDisk,
   loadSecretsFromDisk,
   readPromptFile,
   readRecentRuns,
+  releaseLease,
+  releaseLeasesForIssue,
   resolveActionSkills,
   resolveRuleStorePaths,
   updateRuleOnDisk,
@@ -140,17 +145,28 @@ export class ReceiverService extends Context.Service<
   }
 >()("t3/receiver/ReceiverService") {}
 
-const ensureGitRepo = (gitlabBase: string, gitlabPath: string, localPath: string): void => {
-  if (NodeFS.existsSync(NodePath.join(localPath, ".git"))) {
-    NodeChildProcess.spawnSync("git", ["-C", localPath, "fetch", "origin", "--prune"], {
-      timeout: 60_000,
+const execFileAsync = (
+  cmd: string,
+  args: ReadonlyArray<string>,
+  timeoutMs: number,
+): Promise<boolean> =>
+  new Promise((resolve) => {
+    NodeChildProcess.execFile(cmd, [...args], { timeout: timeoutMs }, (err) => {
+      resolve(!err);
     });
+  });
+
+const ensureGitRepo = async (
+  gitlabBase: string,
+  gitlabPath: string,
+  localPath: string,
+): Promise<void> => {
+  if (NodeFS.existsSync(NodePath.join(localPath, ".git"))) {
+    await execFileAsync("git", ["-C", localPath, "fetch", "origin", "--prune"], 60_000);
     return;
   }
   NodeFS.mkdirSync(NodePath.dirname(localPath), { recursive: true });
-  NodeChildProcess.spawnSync("git", ["clone", `${gitlabBase}/${gitlabPath}.git`, localPath], {
-    timeout: 180_000,
-  });
+  await execFileAsync("git", ["clone", `${gitlabBase}/${gitlabPath}.git`, localPath], 180_000);
 };
 
 const renderBranchName = (template: string | undefined, issueKey: string): string => {
@@ -159,13 +175,17 @@ const renderBranchName = (template: string | undefined, issueKey: string): strin
   return template.replaceAll("{{issue_key_lower}}", lower).replaceAll("{{issue_key}}", issueKey);
 };
 
-const resolveUniqueBranchName = (localPath: string, baseBranch: string, runId: string): string => {
-  const check = NodeChildProcess.spawnSync(
+const resolveUniqueBranchName = async (
+  localPath: string,
+  baseBranch: string,
+  runId: string,
+): Promise<string> => {
+  const exists = await execFileAsync(
     "git",
     ["-C", localPath, "show-ref", "--verify", "--quiet", `refs/heads/${baseBranch}`],
-    { timeout: 10_000 },
+    10_000,
   );
-  if (check.status === 0) {
+  if (exists) {
     return `${baseBranch}-${runId.slice(0, 6)}`;
   }
   return baseBranch;
@@ -393,6 +413,32 @@ const make = Effect.gen(function* () {
           Effect.succeed({ ok: false, status: 0, body: String(err.cause).slice(0, 300) }),
         ),
       );
+      if (forwardRes.ok && issueKey) {
+        const leaseNow = yield* Clock.currentTimeMillis;
+        const leaseTtlMs = (remoteAction.lease_ttl_s ?? 1800) * 1000;
+        acquireLease(
+          storePaths,
+          {
+            ruleId: rule.id,
+            issueKey,
+            runId,
+            kind: "remote",
+            expiresAtMs: leaseNow + leaseTtlMs,
+          },
+          leaseNow,
+        );
+        const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+        if (
+          linearAuth &&
+          remoteAction.auto_set_in_progress !== false &&
+          event.issue?.stateName === "Todo"
+        ) {
+          yield* Effect.tryPromise({
+            try: () => setLinearIssueState(linearAuth, event.issue!.id, "In Progress"),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }).pipe(Effect.ignore);
+        }
+      }
       const record: ReceiverRunRecord = {
         runId,
         ruleId: rule.id,
@@ -490,7 +536,7 @@ const make = Effect.gen(function* () {
     let workspaceStrategy: ThreadLaunch.ThreadLaunchWorkspaceStrategy = { type: "root" };
 
     if (resolvedRepo && action.workspace !== "workspace") {
-      yield* Effect.try({
+      yield* Effect.tryPromise({
         try: () =>
           ensureGitRepo(reposConfig.gitlab_base, resolvedRepo.gitlab_path, resolvedRepo.local_path),
         catch: (cause) => new ReceiverOperationError({ cause }),
@@ -500,10 +546,14 @@ const make = Effect.gen(function* () {
 
       if (action.workspace === "worktree" && issueKey) {
         const baseBranch = renderBranchName(action.branch_template, issueKey);
+        const uniqueBranch = yield* Effect.tryPromise({
+          try: () => resolveUniqueBranchName(workspaceRoot, baseBranch, runId),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(Effect.orElseSucceed(() => baseBranch));
         workspaceStrategy = {
           type: "worktree",
           baseRef: action.base_ref ?? `origin/${resolvedRepo.default_branch ?? "master"}`,
-          branch: resolveUniqueBranchName(workspaceRoot, baseBranch, runId),
+          branch: uniqueBranch,
           startFromOrigin: true,
         };
       }
@@ -559,8 +609,21 @@ const make = Effect.gen(function* () {
     appendRunRecord(storePaths, queuedRecord);
 
     const inFlightKey = issueKey ? `${rule.id}:${issueKey}` : null;
-    if (inFlightKey) {
+    if (inFlightKey && issueKey) {
       inFlightIssueRules.add(inFlightKey);
+      const leaseNow = yield* Clock.currentTimeMillis;
+      const leaseTtlMs = ((action.timeout_s ?? 600) + 120) * 1000;
+      acquireLease(
+        storePaths,
+        {
+          ruleId: rule.id,
+          issueKey,
+          runId,
+          kind: "local",
+          expiresAtMs: leaseNow + leaseTtlMs,
+        },
+        leaseNow,
+      );
     }
 
     const executeThread = Effect.gen(function* () {
@@ -613,6 +676,17 @@ const make = Effect.gen(function* () {
             source: "agent",
           })
           .pipe(Effect.ignore);
+
+        if (action.auto_set_in_progress !== false && event.issue.stateName === "Todo") {
+          const secrets = loadSecretsFromDisk(storePaths);
+          const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+          if (linearAuth) {
+            yield* Effect.tryPromise({
+              try: () => setLinearIssueState(linearAuth, event.issue!.id, "In Progress"),
+              catch: (cause) => new ReceiverOperationError({ cause }),
+            }).pipe(Effect.ignore);
+          }
+        }
       }
 
       appendRunRecord(storePaths, {
@@ -691,12 +765,20 @@ const make = Effect.gen(function* () {
         }),
       ),
       Effect.ensuring(
-        Effect.sync(() => {
-          if (inFlightKey) {
-            inFlightIssueRules.delete(inFlightKey);
-          }
-          runningCount = Math.max(0, runningCount - 1);
-        }),
+        Clock.currentTimeMillis.pipe(
+          Effect.tap((endNow) =>
+            Effect.sync(() => {
+              if (inFlightKey) {
+                inFlightIssueRules.delete(inFlightKey);
+              }
+              if (issueKey) {
+                releaseLease(storePaths, rule.id, issueKey, runId, endNow);
+              }
+              runningCount = Math.max(0, runningCount - 1);
+            }),
+          ),
+          Effect.asVoid,
+        ),
       ),
       Effect.catchCause((cause) =>
         Effect.logWarning("Receiver thread execution failed", { ruleId: rule.id, cause }),
@@ -714,10 +796,26 @@ const make = Effect.gen(function* () {
     const rules = loadRulesFromDisk(storePaths);
     const records: Array<ReceiverRunRecord> = [];
     for (const event of events) {
+      if (
+        event.source === "linear" &&
+        event.issue &&
+        (event.eventType === "label_added" ||
+          event.eventType === "label_removed" ||
+          ["Blocked", "Done", "Canceled", "Duplicate"].includes(event.issue.stateName))
+      ) {
+        releaseLeasesForIssue(storePaths, event.issue.identifier, now, { onlyKind: "remote" });
+      }
       for (const rule of rules) {
         if (!matchRule(rule, event)) continue;
         const issueKey = event.issue?.identifier ?? event.gitlab?.issueKey;
-        if (issueKey && inFlightIssueRules.has(`${rule.id}:${issueKey}`)) continue;
+        if (
+          issueKey &&
+          rule.action.type !== "script" &&
+          (inFlightIssueRules.has(`${rule.id}:${issueKey}`) ||
+            hasActiveLease(storePaths, rule.id, issueKey, now))
+        ) {
+          continue;
+        }
         const idemKey = `${rule.id}:${event.idempotencyKey}`;
         const runId = NodeCrypto.randomUUID();
         const existing = checkOrRecordIdem(idemKey, runId, now);
@@ -765,7 +863,13 @@ const make = Effect.gen(function* () {
           continue;
         }
         if (isInFailureBackoff(rule.id, issue.identifier, now)) continue;
-        if (inFlightIssueRules.has(`${rule.id}:${issue.identifier}`)) continue;
+        if (
+          rule.action.type !== "script" &&
+          (inFlightIssueRules.has(`${rule.id}:${issue.identifier}`) ||
+            hasActiveLease(storePaths, rule.id, issue.identifier, now))
+        ) {
+          continue;
+        }
         const idemKey = `${rule.id}:${synthEvent.idempotencyKey}`;
         const runId = NodeCrypto.randomUUID();
         if (checkOrRecordIdem(idemKey, runId, now)) continue;

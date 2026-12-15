@@ -71,6 +71,15 @@ export const matchRule = (rule: ReceiverRule, event: NormalizedEvent): boolean =
     return false;
   }
 
+  const expectedPipelineStatuses = toArray(when.gitlab_pipeline_status);
+  if (
+    expectedPipelineStatuses.length > 0 &&
+    (!event.gitlab?.pipelineStatus ||
+      !expectedPipelineStatuses.includes(event.gitlab.pipelineStatus))
+  ) {
+    return false;
+  }
+
   const issue = event.issue;
   const rawState = when.state ?? when.states;
   const rawNotState = when.not_state ?? when.state_not;
@@ -227,12 +236,18 @@ export const normalizeLinearWebhook = (
   }
 
   if (action === "update" && "labelIds" in updatedFrom) {
-    const prevIds = new Set(Array.isArray(updatedFrom.labelIds) ? updatedFrom.labelIds : []);
+    const prevIds = new Set(
+      Array.isArray(updatedFrom.labelIds)
+        ? updatedFrom.labelIds.filter((v): v is string => typeof v === "string")
+        : [],
+    );
     const rawLabels = Array.isArray(data.labels) ? data.labels : [];
+    const currentIds = new Set<string>();
     const addedNames: Array<string> = [];
     for (const lbl of rawLabels) {
       if (lbl && typeof lbl === "object") {
         const rec = lbl as { id?: string; name?: string };
+        if (rec.id) currentIds.add(rec.id);
         if (rec.id && rec.name && !prevIds.has(rec.id)) {
           addedNames.push(rec.name);
         }
@@ -244,6 +259,21 @@ export const normalizeLinearWebhook = (
         eventType: "label_added",
         idempotencyKey: `linear:label:${baseKey}:${added}`,
         issue: { ...baseIssue, addedLabel: added },
+        rawPayload: body,
+      });
+    }
+    const removedIds: Array<string> = [];
+    for (const prevId of prevIds) {
+      if (!currentIds.has(prevId)) {
+        removedIds.push(prevId);
+      }
+    }
+    if (removedIds.length > 0) {
+      events.push({
+        source: "linear",
+        eventType: "label_removed",
+        idempotencyKey: `linear:label_removed:${baseKey}:${removedIds.toSorted().join(",")}`,
+        issue: baseIssue,
         rawPayload: body,
       });
     }
@@ -275,26 +305,63 @@ export const normalizeGitLabWebhook = (
 ): NormalizedEvent => {
   const objectKind = String(body.object_kind ?? eventHeader ?? "unknown").toLowerCase();
   const project = (body.project ?? {}) as Record<string, unknown>;
+  const objectAttributes = (body.object_attributes ?? {}) as Record<string, unknown>;
+  const mergeRequest = (body.merge_request ?? {}) as Record<string, unknown>;
   const projectPath =
     typeof project.path_with_namespace === "string" ? project.path_with_namespace : undefined;
   const ref = typeof body.ref === "string" ? body.ref : "";
-  const branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : undefined;
+  const branchFromRef = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : undefined;
+  const branch =
+    branchFromRef ??
+    (typeof objectAttributes.ref === "string" ? objectAttributes.ref : undefined) ??
+    (typeof objectAttributes.source_branch === "string"
+      ? objectAttributes.source_branch
+      : undefined) ??
+    (typeof mergeRequest.source_branch === "string" ? mergeRequest.source_branch : undefined);
   const before = typeof body.before === "string" ? body.before : undefined;
   const after = typeof body.after === "string" ? body.after : undefined;
+  const pipelineStatus =
+    objectKind === "pipeline" && typeof objectAttributes.status === "string"
+      ? objectAttributes.status.toLowerCase()
+      : undefined;
+  const mrLastCommit = (mergeRequest.last_commit ?? {}) as Record<string, unknown>;
+  const sha =
+    (typeof objectAttributes.sha === "string" ? objectAttributes.sha : undefined) ??
+    (typeof mrLastCommit.id === "string" ? mrLastCommit.id : undefined) ??
+    after;
+  const mrIid =
+    typeof mergeRequest.iid === "number"
+      ? mergeRequest.iid
+      : objectKind === "merge_request" && typeof objectAttributes.iid === "number"
+        ? objectAttributes.iid
+        : undefined;
+  const noteBody =
+    objectKind === "note" && typeof objectAttributes.note === "string"
+      ? objectAttributes.note
+      : undefined;
 
   const textCandidates = [
-    JSON.stringify(body.object_attributes ?? {}),
-    JSON.stringify(body.merge_request ?? {}),
+    JSON.stringify(objectAttributes),
+    JSON.stringify(mergeRequest),
     JSON.stringify(body.commit ?? {}),
     ref,
   ].join(" ");
   const issueMatch = ISSUE_KEY_RE.exec(textCandidates);
   const issueKey = issueMatch?.[1]?.toUpperCase();
 
+  const idemSuffix = [
+    pipelineStatus,
+    sha ?? after ?? issueKey ?? String(nowMs),
+    mrIid !== undefined ? `mr${mrIid}` : undefined,
+    typeof objectAttributes.id === "number" ? `ev${objectAttributes.id}` : undefined,
+  ]
+    .filter((v): v is string => Boolean(v))
+    .join(":");
+
   return {
     source: "gitlab",
     eventType: objectKind,
-    idempotencyKey: `gitlab:${objectKind}:${projectPath ?? "unknown"}:${after ?? issueKey ?? nowMs}`,
+    idempotencyKey: `gitlab:${objectKind}:${projectPath ?? "unknown"}:${idemSuffix}`,
     rawPayload: body,
     gitlab: {
       eventKind: objectKind,
@@ -302,6 +369,10 @@ export const normalizeGitLabWebhook = (
       ...(branch !== undefined ? { branch } : {}),
       ...(before !== undefined ? { before } : {}),
       ...(after !== undefined ? { after } : {}),
+      ...(sha !== undefined ? { sha } : {}),
+      ...(pipelineStatus !== undefined ? { pipelineStatus } : {}),
+      ...(mrIid !== undefined ? { mrIid } : {}),
+      ...(noteBody !== undefined ? { noteBody } : {}),
       ...(issueKey !== undefined ? { issueKey } : {}),
     },
   };

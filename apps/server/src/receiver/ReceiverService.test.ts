@@ -13,13 +13,18 @@ import {
   verifyLinearSignature,
 } from "./matcher.ts";
 import {
+  acquireLease,
   buildSkillInjectionBlock,
   ensureRuleStoreDirs,
+  hasActiveLease,
   loadRulesFromDisk,
+  releaseLease,
+  releaseLeasesForIssue,
   resolveActionSkills,
   resolveRuleStorePaths,
   updateRuleOnDisk,
 } from "./ruleStore.ts";
+import { extractGitLabMrRefs, hasLatestReviewApproval } from "./scriptActions.ts";
 import { isDisallowedProvider, type ReceiverReposConfig, type ReceiverRule } from "./types.ts";
 
 const tmpDirs: Array<string> = [];
@@ -248,5 +253,162 @@ action:
     const codexBlock = buildSkillInjectionBlock(skills, "codex", paths, repoDir, fakeHome);
     expect(codexBlock).not.toContain("skill_invoke");
     expect(codexBlock).toContain("# Repo game-feature skill");
+  });
+
+  it("emits label_removed when Linear webhook removes a label and matches rules", () => {
+    const events = normalizeLinearWebhook(
+      {
+        action: "update",
+        type: "Issue",
+        data: {
+          id: "iss-2",
+          identifier: "ADP-171",
+          title: "测试标签移除",
+          description: "",
+          url: "https://linear.app/issue/ADP-171",
+          state: { name: "In Progress", type: "started" },
+          team: { id: "team-2", key: "ADP" },
+          labels: [{ id: "l-impl", name: "!implement" }],
+        },
+        updatedFrom: {
+          labelIds: ["l-impl", "l-fin"],
+        },
+      },
+      "deliv-rm-1",
+    );
+
+    expect(events.map((e) => e.eventType)).toEqual(["label_removed"]);
+    expect(events[0]?.issue?.labels).toEqual(["!implement"]);
+
+    const rule: ReceiverRule = {
+      id: "delegate-implement",
+      name: "Delegate Implement",
+      enabled: true,
+      trigger: {
+        source: "linear",
+        events: ["create", "label_added", "label_removed", "status_changed"],
+        when: {
+          state: ["Todo", "In Progress"],
+          has_labels: ["!implement"],
+          not_labels: ["!finished"],
+        },
+      },
+      action: {
+        type: "thread",
+        provider: "devin-acp",
+        model: "swe-2-1-medium",
+        workspace: "worktree",
+        prompt_file: "prompts/delegate_implement.md",
+      },
+    };
+
+    expect(matchRule(rule, events[0]!)).toBe(true);
+  });
+
+  it("normalizes GitLab pipeline status and matches review_auto_merge rule", () => {
+    const runningEvt = normalizeGitLabWebhook(
+      {
+        object_kind: "pipeline",
+        project: { path_with_namespace: "autoai/three-wave-td" },
+        object_attributes: {
+          id: 901,
+          ref: "codex/adp-171-fix",
+          sha: "abcdef1234567890abcdef1234567890abcdef12",
+          status: "running",
+        },
+      },
+      "Pipeline Hook",
+    );
+    const successEvt = normalizeGitLabWebhook(
+      {
+        object_kind: "pipeline",
+        project: { path_with_namespace: "autoai/three-wave-td" },
+        object_attributes: {
+          id: 901,
+          ref: "codex/adp-171-fix",
+          sha: "abcdef1234567890abcdef1234567890abcdef12",
+          status: "success",
+        },
+      },
+      "Pipeline Hook",
+    );
+
+    expect(successEvt.gitlab?.issueKey).toBe("ADP-171");
+    expect(successEvt.gitlab?.pipelineStatus).toBe("success");
+    expect(runningEvt.idempotencyKey).not.toBe(successEvt.idempotencyKey);
+
+    const reviewMergeRule: ReceiverRule = {
+      id: "route-review-gitlab",
+      name: "Review Auto Merge (GitLab)",
+      enabled: true,
+      trigger: {
+        source: "gitlab",
+        events: ["pipeline"],
+        when: {
+          gitlab_pipeline_status: "success",
+        },
+      },
+      action: {
+        type: "script",
+        script: "review_auto_merge",
+      },
+    };
+
+    expect(matchRule(reviewMergeRule, runningEvt)).toBe(false);
+    expect(matchRule(reviewMergeRule, successEvt)).toBe(true);
+  });
+
+  it("persists local and remote leases on disk and respects expiration and release", () => {
+    const base = makeTempBase();
+    const paths = resolveRuleStorePaths(base);
+    ensureRuleStoreDirs(paths);
+
+    acquireLease(
+      paths,
+      {
+        ruleId: "delegate-implement-art",
+        issueKey: "ADP-172",
+        runId: "run-1",
+        kind: "remote",
+        expiresAtMs: 10_000,
+      },
+      1_000,
+    );
+    expect(hasActiveLease(paths, "delegate-implement-art", "ADP-172", 5_000)).toBe(true);
+    expect(hasActiveLease(paths, "delegate-implement-art", "ADP-172", 10_001)).toBe(false);
+
+    releaseLease(paths, "delegate-implement-art", "ADP-172", "wrong-run", 5_000);
+    expect(hasActiveLease(paths, "delegate-implement-art", "ADP-172", 5_000)).toBe(true);
+
+    releaseLeasesForIssue(paths, "ADP-172", 5_000, { onlyKind: "remote" });
+    expect(hasActiveLease(paths, "delegate-implement-art", "ADP-172", 5_000)).toBe(false);
+  });
+
+  it("extracts GitLab MR refs and evaluates latest review approval correctly", () => {
+    const refs = extractGitLabMrRefs(
+      "MR: http://192.168.0.11/autoai/three-wave-td/merge_requests/12 and http://192.168.0.11/autoai/three-wave-td/-/merge_requests/12 and http://192.168.0.11/autoai/unity-game-template/merge_requests/5",
+    );
+    expect(refs).toEqual([
+      { projectPath: "autoai/three-wave-td", iid: 12 },
+      { projectPath: "autoai/unity-game-template", iid: 5 },
+    ]);
+
+    expect(
+      hasLatestReviewApproval([
+        { body: "评审结论：Approve（可合并）", createdAt: "2026-12-15T01:00:00Z" },
+      ]),
+    ).toBe(true);
+    expect(
+      hasLatestReviewApproval([
+        { body: "评审结论：Approve", createdAt: "2026-12-15T01:00:00Z" },
+        { body: "评审结论：Request Changes，需修复测试", createdAt: "2026-12-15T02:00:00Z" },
+      ]),
+    ).toBe(false);
+    expect(
+      hasLatestReviewApproval([
+        { body: "评审结论：Request Changes", createdAt: "2026-12-15T01:00:00Z" },
+        { body: "预审通过，等待 CI", createdAt: "2026-12-15T02:00:00Z" },
+      ]),
+    ).toBe(true);
   });
 });

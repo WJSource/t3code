@@ -4,9 +4,11 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import {
+  commentOnLinearIssue,
   fetchLinearIssue,
   moveUnblockedDownstreamToTodo,
   setLinearIssueState,
+  updateLinearIssueStateAndLabels,
 } from "./linearClient.ts";
 import type { ReceiverSecrets } from "./ruleStore.ts";
 import type { NormalizedEvent, ReceiverScriptAction } from "./types.ts";
@@ -169,6 +171,241 @@ const recordDingTalkDedupe = (
   }
 };
 
+export interface GitLabMrRef {
+  readonly projectPath: string;
+  readonly iid: number;
+}
+
+const GITLAB_MR_URL_RE =
+  /http:\/\/192\.168\.0\.11\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\/-)?\/merge_requests\/(\d+)/g;
+const REVIEW_APPROVE_RE =
+  /预审通过|评审结论[：:]\s*\*?\*?Approve|Review\s*@[\w.-]+\s*[：:—–-]\s*\*?\*?Approve|结论[：:]\s*\*?\*?Approve/i;
+const REVIEW_REJECT_RE =
+  /评审结论[：:]\s*\*?\*?(?:Request\s*Changes|退回|需返工|不通过)|Review\s*@[\w.-]+\s*[：:—–-]\s*\*?\*?Request\s*Changes|结论[：:]\s*\*?\*?(?:Request\s*Changes|退回|需返工)/i;
+
+export const extractGitLabMrRefs = (text: string): ReadonlyArray<GitLabMrRef> => {
+  const seen = new Set<string>();
+  const refs: Array<GitLabMrRef> = [];
+  for (const match of text.matchAll(GITLAB_MR_URL_RE)) {
+    const projectPath = match[1];
+    const iid = Number(match[2]);
+    if (!projectPath || !Number.isFinite(iid)) continue;
+    const key = `${projectPath}#${iid}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    refs.push({ projectPath, iid });
+  }
+  return refs;
+};
+
+export const hasLatestReviewApproval = (
+  comments: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>,
+): boolean => {
+  const ordered = [...comments].toSorted((a, b) => a.createdAt.localeCompare(b.createdAt));
+  let approved = false;
+  for (const comment of ordered) {
+    if (REVIEW_REJECT_RE.test(comment.body)) {
+      approved = false;
+    } else if (REVIEW_APPROVE_RE.test(comment.body)) {
+      approved = true;
+    }
+  }
+  return approved;
+};
+
+const gitlabApiFetch = async <T>(
+  gitlabBase: string,
+  token: string,
+  path: string,
+  init?: { readonly method?: string; readonly body?: Record<string, unknown> },
+): Promise<{ readonly ok: boolean; readonly status: number; readonly data?: T }> => {
+  const url = `${gitlabBase.replace(/\/+$/u, "")}/api/v4${path}`;
+  // oxlint-disable-next-line effecttsgo/global-fetch -- standalone internal GitLab REST client
+  const res = await fetch(url, {
+    method: init?.method ?? "GET",
+    headers: {
+      "PRIVATE-TOKEN": token,
+      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(init?.body ? { body: JSON.stringify(init.body) } : {}),
+    signal: AbortSignal.timeout(15_000),
+  });
+  let data: T | undefined = undefined;
+  try {
+    data = (await res.json()) as T;
+  } catch {
+    // Non-JSON response body.
+  }
+  return { ok: res.ok, status: res.status, ...(data !== undefined ? { data } : {}) };
+};
+
+export const runReviewAutoMerge = async (
+  event: NormalizedEvent,
+  secrets: ReceiverSecrets,
+  gitlabBase = "http://192.168.0.11",
+): Promise<ScriptActionResult> => {
+  const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+  const issueRef = event.issue?.id ?? event.issue?.identifier ?? event.gitlab?.issueKey;
+  if (!linearAuth || !issueRef) {
+    return { ok: false, summary: "missing linear auth or issue ref" };
+  }
+
+  const info = await fetchLinearIssue(linearAuth, issueRef);
+  if (!info || info.archived) {
+    return { ok: true, summary: "skipped:issue_not_found_or_archived" };
+  }
+  const { issue, comments } = info;
+  if (["completed", "canceled"].includes(issue.stateType)) {
+    return { ok: true, summary: `skipped:terminal_state:${issue.stateName}` };
+  }
+  if (!issue.labels.includes("!review")) {
+    return { ok: true, summary: "skipped:not_in_review" };
+  }
+  if (!hasLatestReviewApproval(comments)) {
+    return { ok: true, summary: "waiting:no_approve_comment" };
+  }
+  if (!issue.labels.includes("!milestone-auto") && !issue.labels.includes("!accepted")) {
+    return { ok: true, summary: "waiting:manual_accepted" };
+  }
+
+  const textBlob = [issue.description, ...comments.map((c) => c.body)].join("\n");
+  const mrRefs = [...extractGitLabMrRefs(textBlob)];
+  if (
+    event.gitlab?.projectPath &&
+    event.gitlab.mrIid !== undefined &&
+    !mrRefs.some(
+      (r) => r.projectPath === event.gitlab?.projectPath && r.iid === event.gitlab?.mrIid,
+    )
+  ) {
+    mrRefs.push({ projectPath: event.gitlab.projectPath, iid: event.gitlab.mrIid });
+  }
+
+  if (mrRefs.length === 0) {
+    await updateLinearIssueStateAndLabels(linearAuth, issue.id, {
+      stateName: "Done",
+      removeLabels: ["!review", "!finished", "!running"],
+    });
+    return { ok: true, summary: "closed_without_mr" };
+  }
+
+  const gitlabToken = secrets.gitlab_token;
+  if (!gitlabToken) {
+    return { ok: false, summary: "missing_gitlab_token" };
+  }
+
+  const mergedLabels: Array<string> = [];
+  for (const mrRef of mrRefs) {
+    const encodedProject = encodeURIComponent(mrRef.projectPath);
+    const mrRes = await gitlabApiFetch<{
+      readonly iid: number;
+      readonly state: string;
+      readonly title: string;
+      readonly sha?: string;
+      readonly web_url?: string;
+    }>(gitlabBase, gitlabToken, `/projects/${encodedProject}/merge_requests/${mrRef.iid}`);
+    if (!mrRes.ok || !mrRes.data) {
+      return {
+        ok: false,
+        summary: `gitlab_mr_fetch_failed:${mrRef.projectPath}!${mrRef.iid}:HTTP_${mrRes.status}`,
+      };
+    }
+    const mr = mrRes.data;
+    if (mr.state === "merged") {
+      mergedLabels.push(`${mrRef.projectPath}!${mrRef.iid}`);
+      continue;
+    }
+    if (mr.state !== "opened") {
+      return {
+        ok: true,
+        summary: `skipped:mr_state_${mr.state}:${mrRef.projectPath}!${mrRef.iid}`,
+      };
+    }
+
+    if (mr.sha) {
+      const pipeRes = await gitlabApiFetch<
+        ReadonlyArray<{ readonly id: number; readonly status: string; readonly web_url?: string }>
+      >(
+        gitlabBase,
+        gitlabToken,
+        `/projects/${encodedProject}/pipelines?sha=${encodeURIComponent(mr.sha)}&per_page=5`,
+      );
+      const latest = pipeRes.ok && Array.isArray(pipeRes.data) ? pipeRes.data[0] : undefined;
+      if (latest) {
+        if (
+          ["running", "pending", "created", "waiting_for_resource", "preparing"].includes(
+            latest.status,
+          )
+        ) {
+          return {
+            ok: true,
+            summary: `waiting:ci_${latest.status}:${mrRef.projectPath}!${mrRef.iid}`,
+          };
+        }
+        if (["failed", "canceled"].includes(latest.status)) {
+          await updateLinearIssueStateAndLabels(linearAuth, issue.id, {
+            addLabels: ["!implement"],
+            removeLabels: ["!review", "!finished", "!running"],
+          });
+          await commentOnLinearIssue(
+            linearAuth,
+            issue.id,
+            `【自动合单拦截】MR ${mr.web_url ?? `!${mrRef.iid}`} 对应最新提交 \`${mr.sha.slice(0, 8)}\` 的 CI 状态为 \`${latest.status}\`${latest.web_url ? `（${latest.web_url}）` : ""}，已自动退回 \`!implement\` 修复。`,
+          );
+          return {
+            ok: true,
+            summary: `returned_to_implement:ci_${latest.status}:${mrRef.projectPath}!${mrRef.iid}`,
+          };
+        }
+      }
+    }
+
+    if (/^(?:WIP|Draft):\s*/i.test(mr.title)) {
+      const cleanTitle = mr.title.replace(/^(?:WIP|Draft):\s*/i, "").trim();
+      await gitlabApiFetch(
+        gitlabBase,
+        gitlabToken,
+        `/projects/${encodedProject}/merge_requests/${mrRef.iid}`,
+        {
+          method: "PUT",
+          body: { title: cleanTitle },
+        },
+      );
+    }
+
+    const mergeRes = await gitlabApiFetch<{ readonly state?: string }>(
+      gitlabBase,
+      gitlabToken,
+      `/projects/${encodedProject}/merge_requests/${mrRef.iid}/merge`,
+      {
+        method: "PUT",
+        body: {
+          ...(mr.sha ? { sha: mr.sha } : {}),
+          should_remove_source_branch: false,
+        },
+      },
+    );
+    if (!mergeRes.ok) {
+      if (mergeRes.status === 401 || mergeRes.status === 403) {
+        return {
+          ok: false,
+          summary: `gitlab_merge_forbidden:${mrRef.projectPath}!${mrRef.iid}:HTTP_${mergeRes.status}`,
+        };
+      }
+      return {
+        ok: true,
+        summary: `waiting:mr_not_mergeable:${mrRef.projectPath}!${mrRef.iid}:HTTP_${mergeRes.status}`,
+      };
+    }
+    mergedLabels.push(`${mrRef.projectPath}!${mrRef.iid}`);
+  }
+
+  await updateLinearIssueStateAndLabels(linearAuth, issue.id, {
+    stateName: "Done",
+    removeLabels: ["!review", "!finished", "!running"],
+  });
+  return { ok: true, summary: `merged_and_closed:${mergedLabels.join(",")}` };
+};
+
 export const executeScriptAction = async (
   action: ReceiverScriptAction,
   event: NormalizedEvent,
@@ -203,6 +440,9 @@ export const executeScriptAction = async (
       };
     }
 
+    case "review_auto_merge":
+      return runReviewAutoMerge(event, secrets);
+
     case "dingtalk_notify": {
       const webhookUrl = secrets.dingtalk_webhook_url;
       if (!webhookUrl) {
@@ -213,8 +453,8 @@ export const executeScriptAction = async (
 
       const isManualAcceptance =
         issue.labels.includes("!review") &&
-        issue.labels.includes("!finished") &&
-        !issue.labels.includes("!accepted");
+        !issue.labels.includes("!accepted") &&
+        !issue.labels.includes("!milestone-auto");
       const dedupeKey = `${issue.identifier}:${issue.stateName}:${isManualAcceptance ? "accept" : "blocked"}`;
       const seen = readDingTalkDedupe(options?.dedupeFile);
       if (dedupeKey in seen) {
@@ -224,6 +464,9 @@ export const executeScriptAction = async (
       if (linearAuth) {
         try {
           const full = await fetchLinearIssue(linearAuth, issue.id);
+          if (isManualAcceptance && full && !hasLatestReviewApproval(full.comments)) {
+            return { ok: true, summary: "skipped:review_not_approved_yet" };
+          }
           const alreadyNotified = full?.comments.some((c) => c.body.includes("已发过钉钉提醒"));
           if (alreadyNotified) {
             recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");

@@ -17,6 +17,7 @@ export interface ReceiverTriggerCondition {
   readonly branch?: string;
   readonly gitlab_branch?: string;
   readonly gitlab_project?: string;
+  readonly gitlab_pipeline_status?: string | ReadonlyArray<string>;
   readonly only_when_deliver_type_not_parent?: boolean;
 }
 
@@ -32,6 +33,7 @@ export type ReceiverScriptName =
   | "linear_downstream_todo"
   | "dingtalk_notify"
   | "asset_guard"
+  | "review_auto_merge"
   | "custom";
 
 export interface ReceiverScriptAction {
@@ -63,6 +65,7 @@ export interface ReceiverThreadAction {
   readonly skill_from_deliver_type?: boolean;
   readonly precheck?: "git_permission_denied" | "parent_all_children_terminal";
   readonly auto_archive_thread?: boolean;
+  readonly auto_set_in_progress?: boolean;
   readonly tool_overrides?: ThreadToolOverrides;
   readonly timeout_s?: number;
   readonly on_success?: { readonly enqueue_rule?: string };
@@ -73,6 +76,8 @@ export interface ReceiverRemoteTargetAction {
   readonly type: "remote_target";
   readonly url: string;
   readonly rule_id: string;
+  readonly auto_set_in_progress?: boolean;
+  readonly lease_ttl_s?: number;
   readonly timeout_s?: number;
 }
 
@@ -131,6 +136,10 @@ export interface NormalizedEvent {
     readonly branch?: string;
     readonly before?: string;
     readonly after?: string;
+    readonly sha?: string;
+    readonly pipelineStatus?: string;
+    readonly mrIid?: number;
+    readonly noteBody?: string;
     readonly issueKey?: string;
   };
 }

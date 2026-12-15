@@ -34,6 +34,7 @@ export interface RuleStorePaths {
   readonly skillsDir: string;
   readonly reposFile: string;
   readonly runsFile: string;
+  readonly leasesFile: string;
   readonly secretsFile: string;
   readonly defaultWorkspaceDir: string;
 }
@@ -47,6 +48,7 @@ export const resolveRuleStorePaths = (baseDir: string): RuleStorePaths => {
     skillsDir: NodePath.join(automationsDir, "skills"),
     reposFile: NodePath.join(automationsDir, "repos.yaml"),
     runsFile: NodePath.join(automationsDir, "runs.jsonl"),
+    leasesFile: NodePath.join(automationsDir, "leases.json"),
     secretsFile: NodePath.join(automationsDir, "secrets.json"),
     defaultWorkspaceDir: NodePath.join(baseDir, "workspace"),
   };
@@ -180,13 +182,17 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
   const legacyToken = NodeFS.existsSync(legacyTokenPath)
     ? NodeFS.readFileSync(legacyTokenPath, "utf8").trim()
     : undefined;
+  const legacyGitlabTokenPath = NodePath.join(NodeOS.homedir(), ".gitlab-token");
+  const legacyGitlabToken = NodeFS.existsSync(legacyGitlabTokenPath)
+    ? NodeFS.readFileSync(legacyGitlabTokenPath, "utf8").trim()
+    : undefined;
 
   const linearApiKey = process.env.LINEAR_API_KEY ?? fromFile.linear_api_key;
   const linearWebhookSecret = process.env.LINEAR_WEBHOOK_SECRET ?? fromFile.linear_webhook_secret;
   const gitlabWebhookToken = process.env.GITLAB_WEBHOOK_TOKEN ?? fromFile.gitlab_webhook_token;
   const receiverToken = process.env.DEVIN_RECEIVER_TOKEN ?? fromFile.receiver_token ?? legacyToken;
   const dingtalkWebhookUrl = process.env.DINGTALK_WEBHOOK_URL ?? fromFile.dingtalk_webhook_url;
-  const gitlabToken = process.env.GITLAB_TOKEN ?? fromFile.gitlab_token;
+  const gitlabToken = process.env.GITLAB_TOKEN ?? fromFile.gitlab_token ?? legacyGitlabToken;
 
   return {
     ...(linearApiKey !== undefined ? { linear_api_key: linearApiKey } : {}),
@@ -319,6 +325,117 @@ export const buildSkillInjectionBlock = (
     lines.push("", `### Skill: ${skill.name} (${skill.path})`, "", skill.content);
   }
   return lines.join("\n");
+};
+
+export interface ReceiverLeaseEntry {
+  readonly key: string;
+  readonly ruleId: string;
+  readonly issueKey: string;
+  readonly runId: string;
+  readonly kind: "local" | "remote";
+  readonly expiresAtMs: number;
+  readonly threadId?: string;
+}
+
+const writeLeasesAtomic = (
+  paths: RuleStorePaths,
+  leases: Readonly<Record<string, ReceiverLeaseEntry>>,
+): void => {
+  try {
+    NodeFS.mkdirSync(paths.automationsDir, { recursive: true });
+    const tmp = `${paths.leasesFile}.tmp.${process.pid}`;
+    NodeFS.writeFileSync(tmp, `${JSON.stringify(leases, null, 2)}\n`, "utf8");
+    NodeFS.renameSync(tmp, paths.leasesFile);
+  } catch {
+    // Non-fatal: in-memory inFlightIssueRules still guards current process.
+  }
+};
+
+export const readActiveLeases = (
+  paths: RuleStorePaths,
+  nowMs: number,
+): Record<string, ReceiverLeaseEntry> => {
+  if (!NodeFS.existsSync(paths.leasesFile)) return {};
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(paths.leasesFile, "utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const active: Record<string, ReceiverLeaseEntry> = {};
+    for (const [k, raw] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!raw || typeof raw !== "object") continue;
+      const entry = raw as Partial<ReceiverLeaseEntry>;
+      if (
+        typeof entry.key === "string" &&
+        typeof entry.ruleId === "string" &&
+        typeof entry.issueKey === "string" &&
+        typeof entry.runId === "string" &&
+        (entry.kind === "local" || entry.kind === "remote") &&
+        typeof entry.expiresAtMs === "number" &&
+        entry.expiresAtMs > nowMs
+      ) {
+        active[k] = entry as ReceiverLeaseEntry;
+      }
+    }
+    return active;
+  } catch {
+    return {};
+  }
+};
+
+export const hasActiveLease = (
+  paths: RuleStorePaths,
+  ruleId: string,
+  issueKey: string,
+  nowMs: number,
+): boolean => {
+  const key = `${ruleId}:${issueKey}`;
+  return key in readActiveLeases(paths, nowMs);
+};
+
+export const acquireLease = (
+  paths: RuleStorePaths,
+  entry: Omit<ReceiverLeaseEntry, "key">,
+  nowMs: number,
+): void => {
+  const active = readActiveLeases(paths, nowMs);
+  const key = `${entry.ruleId}:${entry.issueKey}`;
+  active[key] = { ...entry, key };
+  writeLeasesAtomic(paths, active);
+};
+
+export const releaseLease = (
+  paths: RuleStorePaths,
+  ruleId: string,
+  issueKey: string,
+  runId: string,
+  nowMs: number,
+): void => {
+  const active = readActiveLeases(paths, nowMs);
+  const key = `${ruleId}:${issueKey}`;
+  const current = active[key];
+  if (current && current.runId === runId) {
+    delete active[key];
+    writeLeasesAtomic(paths, active);
+  }
+};
+
+export const releaseLeasesForIssue = (
+  paths: RuleStorePaths,
+  issueKey: string,
+  nowMs: number,
+  options?: { readonly excludeRuleId?: string; readonly onlyKind?: "local" | "remote" },
+): void => {
+  const active = readActiveLeases(paths, nowMs);
+  let changed = false;
+  for (const [k, entry] of Object.entries(active)) {
+    if (entry.issueKey !== issueKey) continue;
+    if (options?.excludeRuleId && entry.ruleId === options.excludeRuleId) continue;
+    if (options?.onlyKind && entry.kind !== options.onlyKind) continue;
+    delete active[k];
+    changed = true;
+  }
+  if (changed) {
+    writeLeasesAtomic(paths, active);
+  }
 };
 
 export const appendRunRecord = (paths: RuleStorePaths, record: ReceiverRunRecord): void => {
