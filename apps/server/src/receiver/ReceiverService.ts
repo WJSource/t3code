@@ -1,0 +1,826 @@
+// oxlint-disable effecttsgo/node-builtin-import -- receiver git/fs/uuid boundary
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import {
+  CommandId,
+  IssueTrackerKind,
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
+import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+
+import * as ServerConfig from "../config.ts";
+import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
+import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import {
+  commentOnLinearIssue,
+  fetchLinearIssue,
+  listRecentActiveLinearIssues,
+  updateLinearIssueLabels,
+} from "./linearClient.ts";
+import {
+  matchRule,
+  normalizeGitLabWebhook,
+  normalizeLinearWebhook,
+  resolveRepoForText,
+  verifyLinearSignature,
+} from "./matcher.ts";
+import {
+  appendRunRecord,
+  ensureRuleStoreDirs,
+  loadReposConfigFromDisk,
+  loadRulesFromDisk,
+  loadSecretsFromDisk,
+  readPromptFile,
+  readRecentRuns,
+  resolveRuleStorePaths,
+  updateRuleOnDisk,
+} from "./ruleStore.ts";
+import { executeScriptAction, runAssetGuardSync } from "./scriptActions.ts";
+import {
+  isDisallowedProvider,
+  type NormalizedEvent,
+  type ReceiverRule,
+  type ReceiverRulePatch,
+  type ReceiverRunRecord,
+  type ReceiverThreadAction,
+} from "./types.ts";
+
+const IDEM_TTL_MS = 10 * 60 * 1000;
+const FALLBACK_TTL_MS = 15 * 60 * 1000;
+const RECONCILE_INTERVAL = Duration.minutes(2);
+const MAX_CONCURRENCY = 2;
+
+const JsonRecordSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+
+class ReceiverOperationError extends Schema.TaggedError<ReceiverOperationError>()(
+  "ReceiverOperationError",
+  { cause: Schema.Defect() },
+) {}
+
+export interface ReceiverDispatchResponse {
+  readonly status: number;
+  readonly body: Record<string, unknown>;
+}
+
+export class ReceiverService extends Context.Service<
+  ReceiverService,
+  {
+    readonly health: () => Effect.Effect<Record<string, unknown>>;
+    readonly listAutomations: () => Effect.Effect<{
+      readonly rules: ReadonlyArray<ReceiverRule>;
+      readonly runs: ReadonlyArray<ReceiverRunRecord>;
+      readonly providers: ReadonlyArray<{
+        readonly instanceId: string;
+        readonly label: string;
+        readonly status: string;
+      }>;
+      readonly automationsDir: string;
+    }>;
+    readonly updateAutomation: (
+      id: string,
+      patch: ReceiverRulePatch,
+    ) => Effect.Effect<ReceiverRule | null>;
+    readonly triggerAutomation: (
+      id: string,
+      input: { readonly issueKey?: string },
+    ) => Effect.Effect<ReceiverDispatchResponse>;
+    readonly handleLinearWebhook: (
+      rawBody: string,
+      headers: Readonly<Record<string, string | undefined>>,
+    ) => Effect.Effect<ReceiverDispatchResponse>;
+    readonly handleGitLabWebhook: (
+      rawBody: string,
+      headers: Readonly<Record<string, string | undefined>>,
+    ) => Effect.Effect<ReceiverDispatchResponse>;
+    readonly handleLegacyJob: (
+      rawBody: string,
+      headers: Readonly<Record<string, string | undefined>>,
+      isLoopback: boolean,
+    ) => Effect.Effect<ReceiverDispatchResponse>;
+    readonly reconcileLinearOnce: () => Effect.Effect<{
+      readonly scanned: number;
+      readonly dispatched: number;
+    }>;
+    readonly startBackgroundLoops: () => Effect.Effect<void>;
+  }
+>()("t3/receiver/ReceiverService") {}
+
+const ensureGitRepo = (gitlabBase: string, gitlabPath: string, localPath: string): void => {
+  if (NodeFS.existsSync(NodePath.join(localPath, ".git"))) {
+    NodeChildProcess.spawnSync("git", ["-C", localPath, "fetch", "origin", "--prune"], {
+      timeout: 60_000,
+    });
+    return;
+  }
+  NodeFS.mkdirSync(NodePath.dirname(localPath), { recursive: true });
+  NodeChildProcess.spawnSync("git", ["clone", `${gitlabBase}/${gitlabPath}.git`, localPath], {
+    timeout: 180_000,
+  });
+};
+
+const renderBranchName = (template: string | undefined, issueKey: string): string => {
+  const lower = issueKey.toLowerCase();
+  if (!template) return `codex/${lower}-local`;
+  return template.replaceAll("{{issue_key_lower}}", lower).replaceAll("{{issue_key}}", issueKey);
+};
+
+const decodeJsonRecordEffect = Schema.decodeEffect(JsonRecordSchema);
+const decodeJsonRecord = (raw: string) => decodeJsonRecordEffect(raw).pipe(Effect.option);
+
+const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
+
+const make = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  const projects = yield* ProjectService.ProjectService;
+  const launches = yield* ThreadLaunch.ThreadLaunchService;
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const threadIssues = yield* ThreadIssueService.ThreadIssueService;
+  const providers = yield* ProviderRegistry.ProviderRegistry;
+  const scope = yield* Effect.scope;
+
+  const storePaths = resolveRuleStorePaths(config.baseDir);
+  ensureRuleStoreDirs(storePaths);
+
+  const semaphore = yield* Semaphore.make(MAX_CONCURRENCY);
+  const seenIdem = new Map<string, { readonly ts: number; readonly runId: string }>();
+  const cloudFallbackUntil = new Map<string, number>();
+  const scheduleLastRun = new Map<string, number>();
+  let runningCount = 0;
+
+  const checkOrRecordIdem = (key: string, runId: string, now: number): string | null => {
+    for (const [k, v] of seenIdem) {
+      if (now - v.ts > IDEM_TTL_MS) seenIdem.delete(k);
+    }
+    if (!key) return null;
+    const existing = seenIdem.get(key);
+    if (existing) return existing.runId;
+    seenIdem.set(key, { ts: now, runId });
+    return null;
+  };
+
+  const markCloudFallback = (ruleId: string, issueKey: string, now: number): void => {
+    if (!ruleId || !issueKey) return;
+    cloudFallbackUntil.set(`${ruleId}:${issueKey}`, now + FALLBACK_TTL_MS);
+  };
+
+  const consumeCloudFallback = (ruleId: string, issueKey: string, now: number): boolean => {
+    for (const [k, ts] of cloudFallbackUntil) {
+      if (ts <= now) cloudFallbackUntil.delete(k);
+    }
+    const key = `${ruleId}:${issueKey}`;
+    if (cloudFallbackUntil.has(key)) {
+      cloudFallbackUntil.delete(key);
+      return true;
+    }
+    return false;
+  };
+
+  const resolveOrBootstrapProject = Effect.fn("ReceiverService.resolveOrBootstrapProject")(
+    function* (workspaceRoot: string, title: string) {
+      const existing = yield* projects
+        .getByWorkspaceRoot(workspaceRoot)
+        .pipe(Effect.catch(() => Effect.succeedNone));
+      if (Option.isSome(existing)) {
+        return existing.value.id;
+      }
+      const id = ProjectId.make(`proj-receiver-${NodeCrypto.randomUUID().slice(0, 8)}`);
+      const boot = yield* projects.bootstrap({
+        commandId: CommandId.make(`receiver:project:${NodeCrypto.randomUUID()}`),
+        projectId: id,
+        workspaceRoot,
+        title,
+      });
+      return boot.project.id;
+    },
+  );
+
+  const applyThreadFailureAction = Effect.fn("ReceiverService.applyThreadFailureAction")(function* (
+    rule: ReceiverRule,
+    action: ReceiverThreadAction,
+    event: NormalizedEvent,
+    reason: string,
+  ) {
+    const secrets = loadSecretsFromDisk(storePaths);
+    const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+    const issueKey = event.issue?.identifier;
+    const onFailure = action.on_failure;
+    if (!onFailure || !linearAuth || !issueKey) return;
+
+    if (onFailure.fallback_cloud) {
+      const now = yield* Clock.currentTimeMillis;
+      markCloudFallback(rule.id, issueKey, now);
+    }
+    if (onFailure.remove_label) {
+      yield* Effect.tryPromise({
+        try: () =>
+          updateLinearIssueLabels(linearAuth, issueKey, { remove: [onFailure.remove_label!] }),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+    }
+    if (onFailure.swap_label) {
+      const [fromLbl, toLbl] = onFailure.swap_label;
+      yield* Effect.tryPromise({
+        try: () =>
+          updateLinearIssueLabels(linearAuth, issueKey, { remove: [fromLbl], add: [toLbl] }),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+    }
+    if (onFailure.add_label) {
+      yield* Effect.tryPromise({
+        try: () => updateLinearIssueLabels(linearAuth, issueKey, { add: [onFailure.add_label!] }),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+    }
+    const commentBody = onFailure.comment
+      ? onFailure.comment.replaceAll("{{reason}}", reason).replaceAll("{{rule}}", rule.id)
+      : `【T3 Code 本地执行失败】规则 \`${rule.id}\`：${reason}`;
+    yield* Effect.tryPromise({
+      try: () => commentOnLinearIssue(linearAuth, issueKey, commentBody),
+      catch: (cause) => new ReceiverOperationError({ cause }),
+    }).pipe(Effect.ignore);
+  });
+
+  const runRule = Effect.fn("ReceiverService.runRule")(function* (
+    rule: ReceiverRule,
+    event: NormalizedEvent,
+    runId: string,
+  ): Effect.fn.Return<ReceiverRunRecord> {
+    const startedAt = yield* nowIso;
+    const issueKey = event.issue?.identifier ?? event.gitlab?.issueKey;
+    const issueUrl = event.issue?.url;
+
+    if (rule.action.type === "script") {
+      const secrets = loadSecretsFromDisk(storePaths);
+      const scriptAction = rule.action;
+      const res = yield* Effect.tryPromise({
+        try: () => executeScriptAction(scriptAction, event, secrets),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(
+        Effect.catch((err) =>
+          Effect.succeed({
+            ok: false,
+            fallbackCloud: true,
+            summary: String(err.cause),
+          }),
+        ),
+      );
+      const record: ReceiverRunRecord = {
+        runId,
+        ruleId: rule.id,
+        ruleName: rule.name,
+        source: event.source,
+        eventType: event.eventType,
+        ...(issueKey !== undefined ? { issueKey } : {}),
+        ...(issueUrl !== undefined ? { issueUrl } : {}),
+        status: res.ok ? "completed" : res.fallbackCloud ? "fallback_cloud" : "failed",
+        summary: res.summary,
+        startedAt,
+        finishedAt: yield* nowIso,
+      };
+      appendRunRecord(storePaths, record);
+      return record;
+    }
+
+    const action = rule.action;
+    if (isDisallowedProvider(action.provider)) {
+      const record: ReceiverRunRecord = {
+        runId,
+        ruleId: rule.id,
+        ruleName: rule.name,
+        source: event.source,
+        eventType: event.eventType,
+        ...(issueKey !== undefined ? { issueKey } : {}),
+        ...(issueUrl !== undefined ? { issueUrl } : {}),
+        provider: action.provider,
+        model: action.model,
+        status: "skipped",
+        summary: `disallowed provider: ${action.provider}`,
+        startedAt,
+        finishedAt: yield* nowIso,
+      };
+      appendRunRecord(storePaths, record);
+      return record;
+    }
+
+    const reposConfig = loadReposConfigFromDisk(storePaths);
+    const textBlob = `${event.issue?.title ?? ""}\n${event.issue?.description ?? ""}\n${event.gitlab?.projectPath ?? ""}`;
+    const resolvedRepo = resolveRepoForText(textBlob, reposConfig);
+
+    let workspaceRoot = reposConfig.default_workspace;
+    let projectTitle = "t3-receiver-workspace";
+    let workspaceStrategy: ThreadLaunch.ThreadLaunchWorkspaceStrategy = { type: "root" };
+
+    if (resolvedRepo && action.workspace !== "workspace") {
+      yield* Effect.try({
+        try: () =>
+          ensureGitRepo(reposConfig.gitlab_base, resolvedRepo.gitlab_path, resolvedRepo.local_path),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+      workspaceRoot = resolvedRepo.local_path;
+      projectTitle = resolvedRepo.gitlab_path;
+
+      if (action.workspace === "worktree" && issueKey) {
+        workspaceStrategy = {
+          type: "worktree",
+          baseRef: action.base_ref ?? `origin/${resolvedRepo.default_branch ?? "master"}`,
+          branch: renderBranchName(action.branch_template, issueKey),
+          startFromOrigin: true,
+        };
+      }
+    }
+
+    const promptBody = yield* Effect.try({
+      try: () => readPromptFile(storePaths, action.prompt_file),
+      catch: (cause) => new ReceiverOperationError({ cause }),
+    }).pipe(Effect.orElseSucceed(() => `Execute automation rule ${rule.id} (${rule.name}).`));
+
+    const ctxLines = [
+      `规则 ID：${rule.id}`,
+      `触发来源：${event.source}:${event.eventType}`,
+      ...(issueKey ? [`工单标识：${issueKey}`] : []),
+      ...(event.issue?.title ? [`工单标题：${event.issue.title}`] : []),
+      ...(event.issue?.url ? [`工单链接：${event.issue.url}`] : []),
+      ...(resolvedRepo ? [`目标 GitLab 仓库：${resolvedRepo.gitlab_path}`] : []),
+      ...(action.workspace === "readonly_repo"
+        ? [`本地只读仓库路径：${workspaceRoot}（请只读检查，严禁重新 git clone 或修改工作区）`]
+        : []),
+      "请严格按以上指令执行并输出简短结果摘要。",
+    ];
+    const fullPrompt = `${promptBody}\n\n---\n\n${ctxLines.join("\n")}`;
+
+    const queuedRecord: ReceiverRunRecord = {
+      runId,
+      ruleId: rule.id,
+      ruleName: rule.name,
+      source: event.source,
+      eventType: event.eventType,
+      ...(issueKey !== undefined ? { issueKey } : {}),
+      ...(issueUrl !== undefined ? { issueUrl } : {}),
+      provider: action.provider,
+      model: action.model,
+      status: "queued",
+      summary: "queued for T3 Code Thread execution",
+      startedAt,
+    };
+    appendRunRecord(storePaths, queuedRecord);
+
+    const executeThread = Effect.gen(function* () {
+      runningCount += 1;
+      const projectId = yield* resolveOrBootstrapProject(workspaceRoot, projectTitle);
+      const threadId = ThreadId.make(`receiver:${rule.id}:${runId.slice(0, 12)}`);
+      const commandId = CommandId.make(`receiver:launch:${runId}`);
+      const messageId = MessageId.make(`receiver:msg:${runId}`);
+      const title = issueKey
+        ? `[${issueKey}] ${rule.name}${event.issue?.title ? ` · ${event.issue.title.slice(0, 48)}` : ""}`
+        : `[${rule.id}] ${rule.name}`;
+
+      const launched = yield* launches.launch({
+        commandId,
+        threadId,
+        projectId,
+        title,
+        titleRenamed: true,
+        modelSelection: {
+          instanceId: ProviderInstanceId.make(action.provider),
+          model: action.model,
+        },
+        runtimeMode: action.runtime_mode ?? "full-access",
+        interactionMode: "default",
+        ...(action.tool_overrides !== undefined ? { toolOverrides: action.tool_overrides } : {}),
+        workspaceStrategy,
+        initialMessage: {
+          messageId,
+          text: fullPrompt,
+          attachments: [],
+        },
+        createdBy: "system",
+        creationSource: "server",
+      });
+
+      if (event.issue) {
+        yield* threadIssues
+          .link({
+            threadId: launched.threadId,
+            ref: {
+              projectId,
+              tracker: IssueTrackerKind.make("linear"),
+              host: "linear.app",
+              scope: event.issue.teamKey,
+              key: event.issue.identifier,
+            },
+            url: event.issue.url,
+            displayKey: event.issue.identifier,
+            title: event.issue.title,
+            source: "agent",
+          })
+          .pipe(Effect.ignore);
+      }
+
+      appendRunRecord(storePaths, {
+        ...queuedRecord,
+        threadId: launched.threadId,
+        status: "running",
+        summary: `Thread launched (${action.provider}/${action.model})`,
+      });
+
+      const run = launched.projection.runs.find((r) => r.userMessageId === messageId);
+      if (!run) return;
+
+      const timeoutMs = (action.timeout_s ?? 600) * 1000;
+      const waited = yield* threads.waitForThread({
+        projectId,
+        threadId: launched.threadId,
+        runId: run.id,
+        timeoutMs,
+      });
+
+      const succeeded =
+        !waited.timedOut && waited.run !== null && waited.run.status === "completed";
+      const finishedRecord: ReceiverRunRecord = {
+        ...queuedRecord,
+        threadId: launched.threadId,
+        status: succeeded ? "completed" : "failed",
+        summary: waited.timedOut
+          ? `Timed out after ${action.timeout_s ?? 600}s`
+          : `Run ended with status=${waited.run?.status ?? "unknown"}`,
+        finishedAt: yield* nowIso,
+      };
+      appendRunRecord(storePaths, finishedRecord);
+
+      if (succeeded && action.on_success?.enqueue_rule) {
+        const nextRule = loadRulesFromDisk(storePaths).find(
+          (r) => r.id === action.on_success?.enqueue_rule && r.enabled,
+        );
+        if (nextRule) {
+          const nextRunId = NodeCrypto.randomUUID();
+          yield* runRule(
+            nextRule,
+            {
+              ...event,
+              eventType: `chained_from:${rule.id}`,
+              idempotencyKey: `chain:${nextRule.id}:${issueKey ?? nextRunId}`,
+            },
+            nextRunId,
+          );
+        }
+      } else if (!succeeded) {
+        yield* applyThreadFailureAction(rule, action, event, finishedRecord.summary);
+      }
+    }).pipe(
+      Effect.catch((err) =>
+        Effect.gen(function* () {
+          const msg = err instanceof Error ? err.message : String(err);
+          appendRunRecord(storePaths, {
+            ...queuedRecord,
+            status: "failed",
+            summary: `Dispatch error: ${msg}`,
+            finishedAt: yield* nowIso,
+          });
+          yield* applyThreadFailureAction(rule, action, event, msg);
+        }),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          runningCount = Math.max(0, runningCount - 1);
+        }),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Receiver thread execution failed", { ruleId: rule.id, cause }),
+      ),
+    );
+
+    yield* semaphore.withPermits(1)(executeThread).pipe(Effect.forkIn(scope));
+    return queuedRecord;
+  });
+
+  const dispatchEvents = Effect.fn("ReceiverService.dispatchEvents")(function* (
+    events: ReadonlyArray<NormalizedEvent>,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const rules = loadRulesFromDisk(storePaths);
+    const records: Array<ReceiverRunRecord> = [];
+    for (const event of events) {
+      for (const rule of rules) {
+        if (!matchRule(rule, event)) continue;
+        const idemKey = `${rule.id}:${event.idempotencyKey}`;
+        const runId = NodeCrypto.randomUUID();
+        const existing = checkOrRecordIdem(idemKey, runId, now);
+        if (existing) continue;
+        const record = yield* runRule(rule, event, runId);
+        records.push(record);
+      }
+    }
+    return records;
+  });
+
+  const reconcileLinearOnce = Effect.fn("ReceiverService.reconcileLinearOnce")(function* () {
+    const secrets = loadSecretsFromDisk(storePaths);
+    if (!secrets.linear_api_key) return { scanned: 0, dispatched: 0 };
+    const now = yield* Clock.currentTimeMillis;
+    const issues = yield* Effect.tryPromise({
+      try: () => listRecentActiveLinearIssues(secrets.linear_api_key!),
+      catch: (cause) => new ReceiverOperationError({ cause }),
+    }).pipe(Effect.orElseSucceed(() => [] as ReadonlyArray<NormalizedEvent["issue"]>));
+
+    let dispatched = 0;
+    const rules = loadRulesFromDisk(storePaths).filter(
+      (r) => r.enabled && r.trigger.source === "linear",
+    );
+    for (const issue of issues) {
+      if (!issue) continue;
+      const synthEvent: NormalizedEvent = {
+        source: "linear",
+        eventType: "reconcile",
+        idempotencyKey: `reconcile:${issue.identifier}:${issue.stateName}:${issue.labels.toSorted().join(",")}`,
+        issue,
+        rawPayload: { reconcile: true },
+      };
+      for (const rule of rules) {
+        if (rule.trigger.when?.added_label) continue;
+        if (
+          !matchRule(
+            {
+              ...rule,
+              trigger: { ...rule.trigger, events: ["reconcile"] },
+            },
+            synthEvent,
+          )
+        ) {
+          continue;
+        }
+        const idemKey = `${rule.id}:${synthEvent.idempotencyKey}`;
+        const runId = NodeCrypto.randomUUID();
+        if (checkOrRecordIdem(idemKey, runId, now)) continue;
+        yield* runRule(rule, synthEvent, runId);
+        dispatched += 1;
+      }
+    }
+    return { scanned: issues.length, dispatched };
+  });
+
+  const runScheduleTick = Effect.fn("ReceiverService.runScheduleTick")(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const scheduledAt = yield* nowIso;
+    const rules = loadRulesFromDisk(storePaths).filter(
+      (r) => r.enabled && r.trigger.source === "schedule",
+    );
+    for (const rule of rules) {
+      const intervalMs = (rule.trigger.interval_seconds ?? 3600) * 1000;
+      const last = scheduleLastRun.get(rule.id) ?? 0;
+      if (now - last < intervalMs) continue;
+      scheduleLastRun.set(rule.id, now);
+      const runId = NodeCrypto.randomUUID();
+      yield* runRule(
+        rule,
+        {
+          source: "schedule",
+          eventType: "tick",
+          idempotencyKey: `schedule:${rule.id}:${Math.floor(now / intervalMs)}`,
+          rawPayload: { scheduledAt },
+        },
+        runId,
+      );
+    }
+  });
+
+  return ReceiverService.of({
+    health: Effect.fn("ReceiverService.health")(() =>
+      Effect.sync(() => {
+        const rules = loadRulesFromDisk(storePaths);
+        return {
+          ok: true,
+          version: "t3code-receiver-v1",
+          rules_total: rules.length,
+          rules_enabled: rules.filter((r) => r.enabled).length,
+          running: runningCount,
+          max_concurrency: MAX_CONCURRENCY,
+          automations_dir: storePaths.automationsDir,
+        };
+      }),
+    ),
+
+    listAutomations: Effect.fn("ReceiverService.listAutomations")(function* () {
+      const rules = loadRulesFromDisk(storePaths);
+      const runs = readRecentRuns(storePaths, 100);
+      const allProviders = yield* providers.getProviders;
+      const allowedProviders = allProviders
+        .filter((p) => !isDisallowedProvider(p.instanceId) && !isDisallowedProvider(p.driver))
+        .map((p) => ({
+          instanceId: p.instanceId,
+          label: p.displayName ?? p.instanceId,
+          status: p.status,
+        }));
+      return {
+        rules,
+        runs,
+        providers: allowedProviders,
+        automationsDir: storePaths.automationsDir,
+      };
+    }),
+
+    updateAutomation: Effect.fn("ReceiverService.updateAutomation")(function* (id, patch) {
+      return yield* Effect.try({
+        try: () => updateRuleOnDisk(storePaths, id, patch),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.orElseSucceed(() => null));
+    }),
+
+    triggerAutomation: Effect.fn("ReceiverService.triggerAutomation")(function* (id, input) {
+      const rule = loadRulesFromDisk(storePaths).find((r) => r.id === id);
+      if (!rule) {
+        return { status: 404, body: { error: "rule_not_found", id } };
+      }
+      const secrets = loadSecretsFromDisk(storePaths);
+      let issue: NormalizedEvent["issue"] = undefined;
+      if (input.issueKey && secrets.linear_api_key) {
+        const fetched = yield* Effect.tryPromise({
+          try: () => fetchLinearIssue(secrets.linear_api_key!, input.issueKey!),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(Effect.orElseSucceed(() => null));
+        issue = fetched?.issue;
+      }
+      const runId = NodeCrypto.randomUUID();
+      const record = yield* runRule(
+        rule,
+        {
+          source: rule.trigger.source,
+          eventType: "manual_trigger",
+          idempotencyKey: `manual:${rule.id}:${runId}`,
+          ...(issue !== undefined ? { issue } : {}),
+          rawPayload: { manual: true, issueKey: input.issueKey },
+        },
+        runId,
+      );
+      return { status: 202, body: { ok: true, run: record } };
+    }),
+
+    handleLinearWebhook: Effect.fn("ReceiverService.handleLinearWebhook")(
+      function* (rawBody, headers) {
+        const secrets = loadSecretsFromDisk(storePaths);
+        const sig = headers["linear-signature"];
+        if (!verifyLinearSignature(rawBody, sig, secrets.linear_webhook_secret)) {
+          return { status: 401, body: { error: "invalid_linear_signature" } };
+        }
+        const parsedOpt = yield* decodeJsonRecord(rawBody);
+        if (Option.isNone(parsedOpt)) {
+          return { status: 400, body: { error: "invalid_json" } };
+        }
+        const now = yield* Clock.currentTimeMillis;
+        const events = normalizeLinearWebhook(parsedOpt.value, headers["linear-delivery"], now);
+        const runs = yield* dispatchEvents(events);
+        return {
+          status: 202,
+          body: { ok: true, matched_events: events.length, dispatched: runs.length, runs },
+        };
+      },
+    ),
+
+    handleGitLabWebhook: Effect.fn("ReceiverService.handleGitLabWebhook")(
+      function* (rawBody, headers) {
+        const secrets = loadSecretsFromDisk(storePaths);
+        const token = headers["x-gitlab-token"];
+        if (secrets.gitlab_webhook_token && token !== secrets.gitlab_webhook_token) {
+          return { status: 401, body: { error: "invalid_gitlab_token" } };
+        }
+        const parsedOpt = yield* decodeJsonRecord(rawBody);
+        if (Option.isNone(parsedOpt)) {
+          return { status: 400, body: { error: "invalid_json" } };
+        }
+        const now = yield* Clock.currentTimeMillis;
+        let event = normalizeGitLabWebhook(parsedOpt.value, headers["x-gitlab-event"], now);
+        if (event.gitlab?.issueKey && secrets.linear_api_key) {
+          const fetched = yield* Effect.tryPromise({
+            try: () => fetchLinearIssue(secrets.linear_api_key!, event.gitlab!.issueKey!),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }).pipe(Effect.orElseSucceed(() => null));
+          if (fetched) {
+            event = { ...event, issue: fetched.issue };
+          }
+        }
+        const runs = yield* dispatchEvents([event]);
+        return { status: 202, body: { ok: true, dispatched: runs.length, runs } };
+      },
+    ),
+
+    handleLegacyJob: Effect.fn("ReceiverService.handleLegacyJob")(
+      function* (rawBody, headers, isLoopback) {
+        const secrets = loadSecretsFromDisk(storePaths);
+        const auth = headers.authorization ?? "";
+        const fromCaddy = isLoopback && Boolean(headers["x-forwarded-for"] || headers.via);
+        if (!fromCaddy && secrets.receiver_token && auth !== `Bearer ${secrets.receiver_token}`) {
+          return { status: 401, body: { error: "unauthorized" } };
+        }
+
+        const bodyOpt = yield* decodeJsonRecord(rawBody);
+        if (Option.isNone(bodyOpt)) {
+          return { status: 400, body: { error: "invalid_json" } };
+        }
+        const body = bodyOpt.value;
+        const now = yield* Clock.currentTimeMillis;
+
+        const taskKey = String(body.task_key ?? "").trim();
+        if (taskKey === "asset_guard") {
+          const res = runAssetGuardSync({
+            source: "legacy_job",
+            eventType: "asset_guard",
+            idempotencyKey: `asset_guard:${now}`,
+            rawPayload: body,
+          });
+          return {
+            status: 200,
+            body: {
+              action: res.ok ? "accepted" : "fallback_devin",
+              reason: res.summary,
+              task_key: "asset_guard",
+            },
+          };
+        }
+
+        const issueRaw = (body.issue ?? {}) as Record<string, unknown>;
+        const issueKey = String(issueRaw.identifier ?? issueRaw.id ?? "unknown");
+        const matchedRule = loadRulesFromDisk(storePaths).find(
+          (r) => r.enabled && r.trigger.when?.legacy_task_key === taskKey,
+        );
+        if (!matchedRule) {
+          return {
+            status: 200,
+            body: { action: "fallback_devin", reason: `unsupported_task_key:${taskKey}` },
+          };
+        }
+
+        if (consumeCloudFallback(matchedRule.id, issueKey, now)) {
+          return {
+            status: 200,
+            body: { action: "fallback_devin", reason: `local_${taskKey}_failed_fallback_cloud` },
+          };
+        }
+
+        const idemKey = String(headers["x-idempotency-key"] ?? body.idempotency_key ?? "");
+        const runId = NodeCrypto.randomUUID();
+        const dup = checkOrRecordIdem(idemKey, runId, now);
+        if (dup) {
+          return { status: 200, body: { action: "duplicate", job_id: dup } };
+        }
+
+        const linearAuth = String(
+          headers["x-linear-authorization"] ?? body.linear_auth ?? "",
+        ).trim();
+        const event: NormalizedEvent = {
+          source: "legacy_job",
+          eventType: taskKey,
+          legacyTaskKey: taskKey,
+          idempotencyKey: idemKey || `${taskKey}:${issueKey}:${runId}`,
+          ...(linearAuth ? { linearAuth } : {}),
+          issue: {
+            id: String(issueRaw.id ?? issueKey),
+            identifier: issueKey,
+            title: String(issueRaw.title ?? ""),
+            description: String(issueRaw.description ?? ""),
+            url: String(issueRaw.url ?? `https://linear.app/issue/${issueKey}`),
+            teamKey: issueKey.split("-")[0] ?? "",
+            stateName: String((issueRaw.state as { name?: string } | undefined)?.name ?? ""),
+            stateType: String((issueRaw.state as { type?: string } | undefined)?.type ?? ""),
+            labels: [],
+          },
+          rawPayload: body,
+        };
+
+        yield* runRule(matchedRule, event, runId);
+        return { status: 202, body: { action: "accepted", job_id: runId, task_key: taskKey } };
+      },
+    ),
+
+    reconcileLinearOnce,
+
+    startBackgroundLoops: Effect.fn("ReceiverService.startBackgroundLoops")(function* () {
+      yield* reconcileLinearOnce().pipe(
+        Effect.andThen(runScheduleTick()),
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Receiver background reconcile tick failed", { cause }),
+        ),
+        Effect.repeat(Schedule.spaced(RECONCILE_INTERVAL)),
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      );
+    }),
+  });
+});
+
+export const layer = Layer.effect(ReceiverService, make);

@@ -1,0 +1,450 @@
+import type { NormalizedIssue } from "./types.ts";
+
+const LINEAR_GRAPHQL_URL = "https://api.linear.app/graphql";
+
+interface GraphQLResponse<T> {
+  readonly data?: T;
+  readonly errors?: ReadonlyArray<{ readonly message: string }>;
+}
+
+const graphql = async <T>(
+  authHeader: string,
+  query: string,
+  variables: Record<string, unknown>,
+): Promise<T> => {
+  // oxlint-disable-next-line effecttsgo/global-fetch -- standalone Linear GraphQL client
+  const response = await fetch(LINEAR_GRAPHQL_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: authHeader,
+    },
+    body: JSON.stringify({ query, variables }),
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!response.ok) {
+    throw new Error(`Linear GraphQL HTTP ${response.status}`);
+  }
+  const json = (await response.json()) as GraphQLResponse<T>;
+  if (json.errors && json.errors.length > 0) {
+    throw new Error(json.errors.map((e) => e.message).join("; "));
+  }
+  if (!json.data) {
+    throw new Error("Linear GraphQL returned empty data");
+  }
+  return json.data;
+};
+
+interface RawIssueNode {
+  readonly id: string;
+  readonly identifier: string;
+  readonly title: string;
+  readonly description?: string | null;
+  readonly url: string;
+  readonly archivedAt?: string | null;
+  readonly state?: { readonly id?: string; readonly name: string; readonly type: string } | null;
+  readonly team?: {
+    readonly id: string;
+    readonly key: string;
+    readonly states?: {
+      readonly nodes: ReadonlyArray<{
+        readonly id: string;
+        readonly name: string;
+        readonly type: string;
+      }>;
+    };
+  } | null;
+  readonly labels?: {
+    readonly nodes: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+  } | null;
+  readonly parent?: { readonly id: string } | null;
+  readonly comments?: {
+    readonly nodes: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>;
+  } | null;
+}
+
+const toNormalizedIssue = (raw: RawIssueNode): NormalizedIssue => ({
+  id: raw.id,
+  identifier: raw.identifier,
+  title: raw.title,
+  description: raw.description ?? "",
+  url: raw.url,
+  teamKey: raw.team?.key ?? raw.identifier.split("-")[0] ?? "",
+  ...(raw.team?.id !== undefined ? { teamId: raw.team.id } : {}),
+  stateName: raw.state?.name ?? "",
+  stateType: raw.state?.type ?? "",
+  labels: (raw.labels?.nodes ?? []).map((l) => l.name),
+  ...(raw.parent?.id !== undefined ? { parentId: raw.parent.id } : {}),
+});
+
+export interface LinearIssueWithComments {
+  readonly issue: NormalizedIssue;
+  readonly comments: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>;
+  readonly stateIds: Readonly<Record<string, string>>;
+  readonly labelIds: Readonly<Record<string, string>>;
+  readonly archived: boolean;
+}
+
+export const fetchLinearIssue = async (
+  authHeader: string,
+  ref: string,
+): Promise<LinearIssueWithComments | null> => {
+  const data = await graphql<{ readonly issue: RawIssueNode | null }>(
+    authHeader,
+    `
+      query FetchIssue($ref: String!) {
+        issue(id: $ref) {
+          id
+          identifier
+          title
+          description
+          url
+          archivedAt
+          state {
+            id
+            name
+            type
+          }
+          team {
+            id
+            key
+            states(first: 100) {
+              nodes {
+                id
+                name
+                type
+              }
+            }
+          }
+          labels(first: 50) {
+            nodes {
+              id
+              name
+            }
+          }
+          parent {
+            id
+          }
+          comments(first: 10) {
+            nodes {
+              body
+              createdAt
+            }
+          }
+        }
+      }
+    `,
+    { ref },
+  );
+  if (!data.issue) return null;
+  const stateIds: Record<string, string> = {};
+  for (const st of data.issue.team?.states?.nodes ?? []) {
+    stateIds[st.name] = st.id;
+  }
+  const labelIds: Record<string, string> = {};
+  for (const lbl of data.issue.labels?.nodes ?? []) {
+    labelIds[lbl.name] = lbl.id;
+  }
+  return {
+    issue: toNormalizedIssue(data.issue),
+    comments: data.issue.comments?.nodes ?? [],
+    stateIds,
+    labelIds,
+    archived: Boolean(data.issue.archivedAt),
+  };
+};
+
+const findWorkspaceLabelId = async (
+  authHeader: string,
+  labelName: string,
+): Promise<string | null> => {
+  const data = await graphql<{
+    readonly issueLabels: {
+      readonly nodes: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+    };
+  }>(
+    authHeader,
+    `
+      query FindLabel($name: String!) {
+        issueLabels(first: 5, filter: { name: { eq: $name } }) {
+          nodes {
+            id
+            name
+          }
+        }
+      }
+    `,
+    { name: labelName },
+  );
+  return data.issueLabels.nodes[0]?.id ?? null;
+};
+
+export const setLinearIssueState = async (
+  authHeader: string,
+  issueRef: string,
+  targetStateName: string,
+): Promise<{ readonly changed: boolean; readonly detail: string }> => {
+  const info = await fetchLinearIssue(authHeader, issueRef);
+  if (!info || info.archived) return { changed: false, detail: "issue_not_found_or_archived" };
+  if (info.issue.stateName === targetStateName) {
+    return { changed: false, detail: `already_${targetStateName}` };
+  }
+  const targetId = info.stateIds[targetStateName];
+  if (!targetId) return { changed: false, detail: `state_not_found:${targetStateName}` };
+  await graphql(
+    authHeader,
+    `
+      mutation UpdateState($id: String!, $stateId: String!) {
+        issueUpdate(id: $id, input: { stateId: $stateId }) {
+          success
+        }
+      }
+    `,
+    { id: info.issue.id, stateId: targetId },
+  );
+  return { changed: true, detail: `moved_to_${targetStateName}` };
+};
+
+export const updateLinearIssueLabels = async (
+  authHeader: string,
+  issueRef: string,
+  ops: { readonly add?: ReadonlyArray<string>; readonly remove?: ReadonlyArray<string> },
+): Promise<boolean> => {
+  const info = await fetchLinearIssue(authHeader, issueRef);
+  if (!info || info.archived) return false;
+  const nextIds = new Set(Object.values(info.labelIds));
+  for (const rm of ops.remove ?? []) {
+    const id = info.labelIds[rm];
+    if (id) nextIds.delete(id);
+  }
+  for (const add of ops.add ?? []) {
+    const existing = info.labelIds[add];
+    if (existing) {
+      nextIds.add(existing);
+    } else {
+      const found = await findWorkspaceLabelId(authHeader, add);
+      if (found) nextIds.add(found);
+    }
+  }
+  await graphql(
+    authHeader,
+    `
+      mutation UpdateLabels($id: String!, $labelIds: [String!]!) {
+        issueUpdate(id: $id, input: { labelIds: $labelIds }) {
+          success
+        }
+      }
+    `,
+    { id: info.issue.id, labelIds: [...nextIds] },
+  );
+  return true;
+};
+
+export const commentOnLinearIssue = async (
+  authHeader: string,
+  issueRef: string,
+  body: string,
+): Promise<boolean> => {
+  const info = await fetchLinearIssue(authHeader, issueRef);
+  if (!info || info.archived) return false;
+  await graphql(
+    authHeader,
+    `
+      mutation CreateComment($issueId: String!, $body: String!) {
+        commentCreate(input: { issueId: $issueId, body: $body }) {
+          success
+        }
+      }
+    `,
+    { issueId: info.issue.id, body },
+  );
+  return true;
+};
+
+export const moveUnblockedDownstreamToTodo = async (
+  authHeader: string,
+  doneIssueRef: string,
+): Promise<ReadonlyArray<string>> => {
+  const data = await graphql<{
+    readonly issue: {
+      readonly archivedAt?: string | null;
+      readonly state?: { readonly name: string; readonly type: string } | null;
+      readonly relations?: {
+        readonly nodes: ReadonlyArray<{
+          readonly type: string;
+          readonly relatedIssue?: { readonly id: string } | null;
+        }>;
+      } | null;
+    } | null;
+  }>(
+    authHeader,
+    `
+      query DirectDownstream($id: String!) {
+        issue(id: $id) {
+          archivedAt
+          state {
+            name
+            type
+          }
+          relations(first: 50) {
+            nodes {
+              type
+              relatedIssue {
+                id
+              }
+            }
+          }
+        }
+      }
+    `,
+    { id: doneIssueRef },
+  );
+  const doneIssue = data.issue;
+  if (!doneIssue || doneIssue.archivedAt || doneIssue.state?.type !== "completed") {
+    return [];
+  }
+  const downstreamIds = (doneIssue.relations?.nodes ?? [])
+    .filter((rel) => rel.type === "blocks" && rel.relatedIssue?.id)
+    .map((rel) => rel.relatedIssue!.id);
+
+  const moved: Array<string> = [];
+  for (const candidateId of downstreamIds) {
+    const candidateData = await graphql<{
+      readonly issue: {
+        readonly id: string;
+        readonly identifier: string;
+        readonly archivedAt?: string | null;
+        readonly state?: { readonly name: string; readonly type: string } | null;
+        readonly team?: {
+          readonly states: {
+            readonly nodes: ReadonlyArray<{
+              readonly id: string;
+              readonly name: string;
+              readonly type: string;
+            }>;
+          };
+        } | null;
+        readonly inverseRelations?: {
+          readonly nodes: ReadonlyArray<{
+            readonly type: string;
+            readonly issue?: {
+              readonly id: string;
+              readonly state?: { readonly type: string } | null;
+            } | null;
+          }>;
+        } | null;
+      } | null;
+    }>(
+      authHeader,
+      `
+        query DownstreamReadiness($id: String!) {
+          issue(id: $id) {
+            id
+            identifier
+            archivedAt
+            state {
+              name
+              type
+            }
+            team {
+              states(first: 100) {
+                nodes {
+                  id
+                  name
+                  type
+                }
+              }
+            }
+            inverseRelations(first: 50) {
+              nodes {
+                type
+                issue {
+                  id
+                  state {
+                    type
+                  }
+                }
+              }
+            }
+          }
+        }
+      `,
+      { id: candidateId },
+    );
+    const candidate = candidateData.issue;
+    if (!candidate || candidate.archivedAt || candidate.state?.type !== "backlog") continue;
+    const blockers = (candidate.inverseRelations?.nodes ?? []).filter((r) => r.type === "blocks");
+    const allBlockersDone = blockers.every(
+      (b) => b.issue?.state?.type === "completed" || b.issue?.state?.type === "canceled",
+    );
+    if (!allBlockersDone) continue;
+    const todoState = candidate.team?.states.nodes.find(
+      (s) => s.name === "Todo" || s.type === "unstarted",
+    );
+    if (!todoState) continue;
+    await graphql(
+      authHeader,
+      `
+        mutation MoveDownstreamToTodo($id: String!, $stateId: String!) {
+          issueUpdate(id: $id, input: { stateId: $stateId }) {
+            success
+          }
+        }
+      `,
+      { id: candidate.id, stateId: todoState.id },
+    );
+    moved.push(candidate.identifier);
+  }
+  return moved;
+};
+
+export const listRecentActiveLinearIssues = async (
+  authHeader: string,
+  teamKeys?: ReadonlyArray<string>,
+): Promise<ReadonlyArray<NormalizedIssue>> => {
+  const filter: Record<string, unknown> = {
+    state: { type: { nin: ["completed", "canceled"] } },
+  };
+  if (teamKeys && teamKeys.length > 0) {
+    filter.team = { key: { in: teamKeys } };
+  }
+  const data = await graphql<{
+    readonly issues: { readonly nodes: ReadonlyArray<RawIssueNode> };
+  }>(
+    authHeader,
+    `
+      query ReconcileIssues($filter: IssueFilter) {
+        issues(first: 50, orderBy: updatedAt, filter: $filter) {
+          nodes {
+            id
+            identifier
+            title
+            description
+            url
+            archivedAt
+            state {
+              id
+              name
+              type
+            }
+            team {
+              id
+              key
+            }
+            labels(first: 50) {
+              nodes {
+                id
+                name
+              }
+            }
+            parent {
+              id
+            }
+          }
+        }
+      }
+    `,
+    { filter },
+  );
+  return data.issues.nodes.filter((n) => !n.archivedAt).map(toNormalizedIssue);
+};

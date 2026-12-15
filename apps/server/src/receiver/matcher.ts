@@ -1,0 +1,297 @@
+// oxlint-disable effecttsgo/node-builtin-import -- HMAC verification for Linear webhooks
+import * as NodeCrypto from "node:crypto";
+import type {
+  NormalizedEvent,
+  NormalizedIssue,
+  ReceiverReposConfig,
+  ReceiverRule,
+  RepoAliasEntry,
+} from "./types.ts";
+
+const GITLAB_URL_RE =
+  /http:\/\/192\.168\.0\.11\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?(?:\/|\s|$|\)|\]|"|')/;
+const ISSUE_KEY_RE = /\b([A-Z]{2,10}-\d+)\b/i;
+const PARENT_DELIVER_LABELS = new Set(["!gameplay", "!game-system"]);
+
+const toArray = (value: string | ReadonlyArray<string> | undefined): ReadonlyArray<string> =>
+  value === undefined ? [] : typeof value === "string" ? [value] : value;
+
+export const verifyLinearSignature = (
+  rawBody: string,
+  signatureHeader: string | undefined,
+  secret: string | undefined,
+): boolean => {
+  if (!secret) return true;
+  if (!signatureHeader) return false;
+  const expected = NodeCrypto.createHmac("sha256", secret).update(rawBody, "utf8").digest("hex");
+  const actual = signatureHeader.trim();
+  if (expected.length !== actual.length) return false;
+  return NodeCrypto.timingSafeEqual(Buffer.from(expected), Buffer.from(actual));
+};
+
+export const matchRule = (rule: ReceiverRule, event: NormalizedEvent): boolean => {
+  if (!rule.enabled) return false;
+  const { trigger } = rule;
+
+  if (trigger.source !== event.source) {
+    // Allow legacy_job events to match linear/gitlab rules if legacy_task_key matches explicitly.
+    const matchesLegacyKey =
+      event.source === "legacy_job" &&
+      trigger.when?.legacy_task_key !== undefined &&
+      trigger.when.legacy_task_key === event.legacyTaskKey;
+    if (!matchesLegacyKey) return false;
+  }
+
+  if (
+    event.source !== "legacy_job" &&
+    trigger.events &&
+    trigger.events.length > 0 &&
+    !trigger.events.includes(event.eventType)
+  ) {
+    return false;
+  }
+
+  const when = trigger.when;
+  if (!when) return true;
+
+  if (when.legacy_task_key && event.source === "legacy_job") {
+    if (event.legacyTaskKey !== when.legacy_task_key) return false;
+  }
+
+  if (when.branch && event.gitlab?.branch && event.gitlab.branch !== when.branch) {
+    return false;
+  }
+
+  const issue = event.issue;
+  if (!issue) {
+    return (
+      when.state === undefined &&
+      when.not_state === undefined &&
+      when.added_label === undefined &&
+      when.has_labels === undefined &&
+      when.team_keys === undefined
+    );
+  }
+
+  const teamKeys = toArray(when.team_keys);
+  if (teamKeys.length > 0 && !teamKeys.includes(issue.teamKey)) {
+    return false;
+  }
+
+  const states = toArray(when.state);
+  if (states.length > 0 && !states.includes(issue.stateName)) {
+    return false;
+  }
+
+  const notStates = toArray(when.not_state);
+  if (notStates.length > 0 && notStates.includes(issue.stateName)) {
+    return false;
+  }
+
+  const addedLabels = toArray(when.added_label);
+  if (addedLabels.length > 0) {
+    if (!issue.addedLabel || !addedLabels.includes(issue.addedLabel)) {
+      return false;
+    }
+  }
+
+  if (when.has_labels && when.has_labels.length > 0) {
+    for (const required of when.has_labels) {
+      if (!issue.labels.includes(required)) return false;
+    }
+  }
+
+  if (when.not_labels && when.not_labels.length > 0) {
+    for (const forbidden of when.not_labels) {
+      if (issue.labels.includes(forbidden)) return false;
+    }
+  }
+
+  if (when.only_when_deliver_type_not_parent) {
+    if (issue.labels.some((label) => PARENT_DELIVER_LABELS.has(label))) {
+      return false;
+    }
+  }
+
+  return true;
+};
+
+export const resolveRepoForText = (
+  text: string,
+  reposConfig: ReceiverReposConfig,
+): RepoAliasEntry | null => {
+  if (!text) return null;
+  const urlMatch = GITLAB_URL_RE.exec(text);
+  if (urlMatch?.[1]) {
+    const projectPath = urlMatch[1];
+    for (const entry of Object.values(reposConfig.aliases)) {
+      if (entry.gitlab_path === projectPath) return entry;
+    }
+    return {
+      gitlab_path: projectPath,
+      local_path: `${reposConfig.default_workspace}/repos/${projectPath.replaceAll("/", "__")}`,
+      default_branch: "master",
+    };
+  }
+  for (const [alias, entry] of Object.entries(reposConfig.aliases)) {
+    if (text.includes(alias) || text.includes(entry.gitlab_path)) {
+      return entry;
+    }
+  }
+  return null;
+};
+
+const extractLabels = (raw: unknown): ReadonlyArray<string> => {
+  if (!Array.isArray(raw)) return [];
+  const names: Array<string> = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      names.push(item);
+    } else if (item && typeof item === "object" && "name" in item) {
+      const name = (item as { name?: unknown }).name;
+      if (typeof name === "string") names.push(name);
+    }
+  }
+  return names;
+};
+
+export const normalizeLinearWebhook = (
+  body: Record<string, unknown>,
+  deliveryId?: string,
+  nowMs = 0,
+): ReadonlyArray<NormalizedEvent> => {
+  const action = String(body.action ?? "").toLowerCase();
+  const type = String(body.type ?? "");
+  if (type && type !== "Issue") return [];
+
+  const data = (body.data ?? body.issue ?? {}) as Record<string, unknown>;
+  const id = String(data.id ?? "");
+  const identifier = String(data.identifier ?? id);
+  if (!id && !identifier) return [];
+
+  const stateObj = (data.state ?? {}) as Record<string, unknown>;
+  const teamObj = (data.team ?? {}) as Record<string, unknown>;
+  const labels = extractLabels(
+    Array.isArray(data.labels)
+      ? data.labels
+      : ((data.labels as { nodes?: unknown } | undefined)?.nodes ?? []),
+  );
+  const updatedFrom = (body.updatedFrom ?? {}) as Record<string, unknown>;
+
+  const baseIssue: NormalizedIssue = {
+    id: id || identifier,
+    identifier,
+    title: String(data.title ?? ""),
+    description: String(data.description ?? ""),
+    url: String(data.url ?? (identifier ? `https://linear.app/issue/${identifier}` : "")),
+    teamKey: String(teamObj.key ?? identifier.split("-")[0] ?? ""),
+    ...(typeof teamObj.id === "string" ? { teamId: teamObj.id } : {}),
+    stateName: String(stateObj.name ?? ""),
+    stateType: String(stateObj.type ?? ""),
+    labels,
+    ...(typeof data.parentId === "string" ? { parentId: data.parentId } : {}),
+  };
+
+  const events: Array<NormalizedEvent> = [];
+  const baseKey = deliveryId || `${identifier}:${String(body.webhookTimestamp ?? nowMs)}`;
+
+  if (action === "create") {
+    events.push({
+      source: "linear",
+      eventType: "create",
+      idempotencyKey: `linear:create:${baseKey}`,
+      issue: baseIssue,
+      rawPayload: body,
+    });
+  }
+
+  if (action === "update" && "stateId" in updatedFrom) {
+    events.push({
+      source: "linear",
+      eventType: "status_changed",
+      idempotencyKey: `linear:status:${baseKey}:${baseIssue.stateName}`,
+      issue: baseIssue,
+      rawPayload: body,
+    });
+  }
+
+  if (action === "update" && "labelIds" in updatedFrom) {
+    const prevIds = new Set(Array.isArray(updatedFrom.labelIds) ? updatedFrom.labelIds : []);
+    const rawLabels = Array.isArray(data.labels) ? data.labels : [];
+    const addedNames: Array<string> = [];
+    for (const lbl of rawLabels) {
+      if (lbl && typeof lbl === "object") {
+        const rec = lbl as { id?: string; name?: string };
+        if (rec.id && rec.name && !prevIds.has(rec.id)) {
+          addedNames.push(rec.name);
+        }
+      }
+    }
+    for (const added of addedNames) {
+      events.push({
+        source: "linear",
+        eventType: "label_added",
+        idempotencyKey: `linear:label:${baseKey}:${added}`,
+        issue: { ...baseIssue, addedLabel: added },
+        rawPayload: body,
+      });
+    }
+  }
+
+  // Fallback if caller sent a synthetic event_type (e.g. from Cloudflare Worker router).
+  if (events.length === 0 && typeof body.event_type === "string") {
+    const syntheticType = body.event_type.replace(/^linear:/, "");
+    const addedLabelObj = body.addedLabel as { name?: string } | undefined;
+    events.push({
+      source: "linear",
+      eventType: syntheticType,
+      idempotencyKey: `linear:${syntheticType}:${baseKey}`,
+      issue:
+        addedLabelObj?.name !== undefined
+          ? { ...baseIssue, addedLabel: addedLabelObj.name }
+          : baseIssue,
+      rawPayload: body,
+    });
+  }
+
+  return events;
+};
+
+export const normalizeGitLabWebhook = (
+  body: Record<string, unknown>,
+  eventHeader?: string,
+  nowMs = 0,
+): NormalizedEvent => {
+  const objectKind = String(body.object_kind ?? eventHeader ?? "unknown").toLowerCase();
+  const project = (body.project ?? {}) as Record<string, unknown>;
+  const projectPath =
+    typeof project.path_with_namespace === "string" ? project.path_with_namespace : undefined;
+  const ref = typeof body.ref === "string" ? body.ref : "";
+  const branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : undefined;
+  const before = typeof body.before === "string" ? body.before : undefined;
+  const after = typeof body.after === "string" ? body.after : undefined;
+
+  const textCandidates = [
+    JSON.stringify(body.object_attributes ?? {}),
+    JSON.stringify(body.merge_request ?? {}),
+    JSON.stringify(body.commit ?? {}),
+    ref,
+  ].join(" ");
+  const issueMatch = ISSUE_KEY_RE.exec(textCandidates);
+  const issueKey = issueMatch?.[1]?.toUpperCase();
+
+  return {
+    source: "gitlab",
+    eventType: objectKind,
+    idempotencyKey: `gitlab:${objectKind}:${projectPath ?? "unknown"}:${after ?? issueKey ?? nowMs}`,
+    rawPayload: body,
+    gitlab: {
+      eventKind: objectKind,
+      ...(projectPath !== undefined ? { projectPath } : {}),
+      ...(branch !== undefined ? { branch } : {}),
+      ...(before !== undefined ? { before } : {}),
+      ...(after !== undefined ? { after } : {}),
+      ...(issueKey !== undefined ? { issueKey } : {}),
+    },
+  };
+};
