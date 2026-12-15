@@ -31,6 +31,7 @@ import * as DirectEndpoints from "../src/environment/DirectEndpoints.ts";
 import * as RemoteOpenTargets from "../src/environment/RemoteOpenTargets.ts";
 import * as ServerEnvironment from "../src/environment/ServerEnvironment.ts";
 import * as EnvironmentTheme from "../src/environmentTheme.ts";
+import * as HomeWidgets from "../src/homeWidgets.ts";
 import * as FeedbackStore from "../src/feedback/FeedbackStore.ts";
 import * as GitWorkflowService from "../src/git/GitWorkflowService.ts";
 import * as GuestShareService from "../src/guest/GuestShareService.ts";
@@ -1154,6 +1155,15 @@ export const layerWsRpcTestDefaults = Layer.mergeAll(
       getBranchCommits: unusedMethod,
       getDiffPreview: unusedMethod,
       getDiffFileContents: unusedMethod,
+    }),
+  ),
+  Layer.succeed(
+    HomeWidgets.HomeWidgetService,
+    HomeWidgets.HomeWidgetService.of({
+      list: unusedMethod,
+      subscribeList: unusedStreamMethod,
+      set: unusedMethod,
+      delete: unusedMethod,
     }),
   ),
   Layer.succeed(
