@@ -270,7 +270,11 @@ const make = Effect.gen(function* () {
       const secrets = loadSecretsFromDisk(storePaths);
       const scriptAction = rule.action;
       const res = yield* Effect.tryPromise({
-        try: () => executeScriptAction(scriptAction, event, secrets),
+        try: () =>
+          executeScriptAction(scriptAction, event, secrets, {
+            dedupeFile: NodePath.join(storePaths.automationsDir, "dingtalk-dedupe.json"),
+            nowIso: startedAt,
+          }),
         catch: (cause) => new ReceiverOperationError({ cause }),
       }).pipe(
         Effect.catch((err) =>

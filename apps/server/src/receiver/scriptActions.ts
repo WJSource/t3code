@@ -139,10 +139,41 @@ const sendDingTalkMarkdown = async (
   return res.ok;
 };
 
+const readDingTalkDedupe = (dedupeFile?: string): Record<string, string> => {
+  if (!dedupeFile || !NodeFS.existsSync(dedupeFile)) return {};
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(dedupeFile, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, string>)
+      : {};
+  } catch {
+    return {};
+  }
+};
+
+const recordDingTalkDedupe = (
+  dedupeFile: string | undefined,
+  key: string,
+  timestampIso: string,
+): void => {
+  if (!dedupeFile) return;
+  try {
+    const current = readDingTalkDedupe(dedupeFile);
+    current[key] = timestampIso;
+    NodeFS.mkdirSync(NodePath.dirname(dedupeFile), { recursive: true });
+    const tmp = `${dedupeFile}.tmp`;
+    NodeFS.writeFileSync(tmp, `${JSON.stringify(current, null, 2)}\n`, "utf8");
+    NodeFS.renameSync(tmp, dedupeFile);
+  } catch {
+    // Non-fatal: in-memory idempotency still guards short-term retries.
+  }
+};
+
 export const executeScriptAction = async (
   action: ReceiverScriptAction,
   event: NormalizedEvent,
   secrets: ReceiverSecrets,
+  options?: { readonly dedupeFile?: string; readonly nowIso?: string },
 ): Promise<ScriptActionResult> => {
   const linearAuth = event.linearAuth ?? secrets.linear_api_key;
   const issueRef = event.issue?.id ?? event.issue?.identifier;
@@ -180,11 +211,22 @@ export const executeScriptAction = async (
       const issue = event.issue;
       if (!issue) return { ok: false, summary: "missing issue payload" };
 
+      const isManualAcceptance =
+        issue.labels.includes("!review") &&
+        issue.labels.includes("!finished") &&
+        !issue.labels.includes("!accepted");
+      const dedupeKey = `${issue.identifier}:${issue.stateName}:${isManualAcceptance ? "accept" : "blocked"}`;
+      const seen = readDingTalkDedupe(options?.dedupeFile);
+      if (dedupeKey in seen) {
+        return { ok: true, summary: "deduped_persistent" };
+      }
+
       if (linearAuth) {
         try {
           const full = await fetchLinearIssue(linearAuth, issue.id);
           const alreadyNotified = full?.comments.some((c) => c.body.includes("已发过钉钉提醒"));
           if (alreadyNotified) {
+            recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
             return { ok: true, summary: "deduped_already_notified" };
           }
         } catch {
@@ -192,10 +234,6 @@ export const executeScriptAction = async (
         }
       }
 
-      const isManualAcceptance =
-        issue.labels.includes("!review") &&
-        issue.labels.includes("!finished") &&
-        !issue.labels.includes("!accepted");
       const title = isManualAcceptance
         ? `需要你验收：${issue.identifier}`
         : `需要你处理：${issue.identifier}`;
@@ -207,6 +245,9 @@ export const executeScriptAction = async (
           : `工单处于阻塞/异常，请查看处理：${issue.url}`,
       ];
       const sent = await sendDingTalkMarkdown(webhookUrl, title, bodyLines.join("\n\n"));
+      if (sent) {
+        recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
+      }
       return { ok: sent, summary: sent ? "dingtalk_sent" : "dingtalk_http_error" };
     }
 
