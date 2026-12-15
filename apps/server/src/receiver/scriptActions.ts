@@ -261,6 +261,9 @@ export const runReviewAutoMerge = async (
   if (["completed", "canceled"].includes(issue.stateType)) {
     return { ok: true, summary: `skipped:terminal_state:${issue.stateName}` };
   }
+  if (issue.stateName === "Blocked" || issue.labels.includes("!git-permission-denied")) {
+    return { ok: true, summary: "skipped:blocked_or_permission_denied" };
+  }
   if (!issue.labels.includes("!review")) {
     return { ok: true, summary: "skipped:not_in_review" };
   }
@@ -467,6 +470,9 @@ export const executeScriptAction = async (
       if (linearAuth) {
         try {
           const full = await fetchLinearIssue(linearAuth, issue.id);
+          if (!isManualAcceptance && full && full.issue.stateName !== "Blocked") {
+            return { ok: true, summary: `skipped:state_now_${full.issue.stateName}` };
+          }
           if (isManualAcceptance && full && !hasLatestReviewApproval(full.comments)) {
             return { ok: true, summary: "skipped:review_not_approved_yet" };
           }

@@ -77,6 +77,7 @@ for (const fileName of ruleFiles) {
         when: {
           state: ["Todo", "In Progress", "In Review"],
           has_labels: ["!review"],
+          not_labels: ["!git-permission-denied"],
         },
       },
       action: {
@@ -196,8 +197,9 @@ const HANDOFF_SNIPPETS_BY_RULE = {
   "local-review": `
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态。
+- **严禁**在本评审会话内自行调用 GitLab API 去 WIP、合并 MR、贴 \`!git-permission-denied\` 或把工单设为 \`Done\`（覆盖上文任何要求评审会话自行合单的旧指引）；合并与关单统一由 T3 Code 的 0 模型 \`route-review\` 使用本机 Maintainer Token 执行。
 - 完成评审后在 Linear 写明清晰结论（含 \`评审结论：Approve\` 或 \`评审结论：Request Changes\`），并立即结束 Turn：
-  - **Approve**：保留 \`!review\` 标签不动，T3 Code 会自动运行 0 模型 \`route-review\` 脚本在 CI 绿灯（及需要时的 \`!accepted\`）后自动去 WIP、合并 MR 并关单。
+  - **Approve**：保留 \`!review\` 标签不动，直接结束 Turn；T3 Code 会自动触发 \`route-review\` 在 CI 绿灯（及需要时的 \`!accepted\`）后去 WIP、合并 MR 并关单。
   - **Request Changes**：使用**单次** Linear API 更新移除 \`!review\` 并添加 \`!implement\`。
   - **需人工裁决**：保留 \`!review\` 并将状态设为 \`Blocked\`。
 `,
@@ -219,13 +221,20 @@ for (const fileName of NodeFS.readdirSync(rulesDir).filter(
   if (migratedPrompts.has(fullPath) || !NodeFS.existsSync(fullPath)) continue;
   migratedPrompts.add(fullPath);
   const current = NodeFS.readFileSync(fullPath, "utf8");
-  if (current.includes(MARKER)) {
-    log(`prompt already migrated: ${promptRel}`);
+  const markerIdx = current.indexOf(MARKER);
+  const nextContent =
+    markerIdx >= 0
+      ? `${current.slice(0, markerIdx).trimEnd()}\n\n${snippet.trim()}\n`
+      : `${current.trimEnd()}\n\n${snippet.trim()}\n`;
+  if (nextContent === current) {
+    log(`prompt already up to date: ${promptRel}`);
     continue;
   }
-  log(`append direct-handoff instructions to prompt: ${promptRel}`);
+  log(
+    `${markerIdx >= 0 ? "update" : "append"} direct-handoff instructions in prompt: ${promptRel}`,
+  );
   if (!dryRun) {
-    NodeFS.writeFileSync(fullPath, `${current.trimEnd()}\n\n${snippet.trim()}\n`, "utf8");
+    NodeFS.writeFileSync(fullPath, nextContent, "utf8");
   }
 }
 
