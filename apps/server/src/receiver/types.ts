@@ -6,13 +6,17 @@ export type ReceiverTriggerSource = "linear" | "gitlab" | "schedule" | "legacy_j
 
 export interface ReceiverTriggerCondition {
   readonly state?: string | ReadonlyArray<string>;
+  readonly states?: string | ReadonlyArray<string>;
   readonly not_state?: string | ReadonlyArray<string>;
+  readonly state_not?: string | ReadonlyArray<string>;
   readonly added_label?: string | ReadonlyArray<string>;
   readonly has_labels?: ReadonlyArray<string>;
   readonly not_labels?: ReadonlyArray<string>;
   readonly team_keys?: ReadonlyArray<string>;
   readonly legacy_task_key?: string;
   readonly branch?: string;
+  readonly gitlab_branch?: string;
+  readonly gitlab_project?: string;
   readonly only_when_deliver_type_not_parent?: boolean;
 }
 

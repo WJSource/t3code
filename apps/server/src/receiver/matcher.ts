@@ -58,15 +58,26 @@ export const matchRule = (rule: ReceiverRule, event: NormalizedEvent): boolean =
     if (event.legacyTaskKey !== when.legacy_task_key) return false;
   }
 
-  if (when.branch && event.gitlab?.branch && event.gitlab.branch !== when.branch) {
+  const expectedBranch = when.branch ?? when.gitlab_branch;
+  if (expectedBranch && event.gitlab?.branch && event.gitlab.branch !== expectedBranch) {
+    return false;
+  }
+
+  if (
+    when.gitlab_project &&
+    event.gitlab?.projectPath &&
+    event.gitlab.projectPath !== when.gitlab_project
+  ) {
     return false;
   }
 
   const issue = event.issue;
+  const rawState = when.state ?? when.states;
+  const rawNotState = when.not_state ?? when.state_not;
   if (!issue) {
     return (
-      when.state === undefined &&
-      when.not_state === undefined &&
+      rawState === undefined &&
+      rawNotState === undefined &&
       when.added_label === undefined &&
       when.has_labels === undefined &&
       when.team_keys === undefined
@@ -78,12 +89,12 @@ export const matchRule = (rule: ReceiverRule, event: NormalizedEvent): boolean =
     return false;
   }
 
-  const states = toArray(when.state);
+  const states = toArray(rawState);
   if (states.length > 0 && !states.includes(issue.stateName)) {
     return false;
   }
 
-  const notStates = toArray(when.not_state);
+  const notStates = toArray(rawNotState);
   if (notStates.length > 0 && notStates.includes(issue.stateName)) {
     return false;
   }
