@@ -62,7 +62,12 @@ import {
   resolveRuleStorePaths,
   updateRuleOnDisk,
 } from "./ruleStore.ts";
-import { executeScriptAction, forwardToRemoteTarget, runAssetGuardSync } from "./scriptActions.ts";
+import {
+  executeScriptAction,
+  forwardToRemoteTarget,
+  hasLatestReviewApproval,
+  runAssetGuardSync,
+} from "./scriptActions.ts";
 import {
   isDisallowedProvider,
   type NormalizedEvent,
@@ -479,12 +484,14 @@ const make = Effect.gen(function* () {
       return record;
     }
 
-    if (action.precheck) {
+    const effectivePrecheck =
+      action.precheck ?? (rule.id === "local-review" ? "review_not_already_approved" : undefined);
+    if (effectivePrecheck) {
       const secrets = loadSecretsFromDisk(storePaths);
       const linearAuth = event.linearAuth ?? secrets.linear_api_key;
       if (linearAuth) {
         let skipReason: string | null = null;
-        if (action.precheck === "git_permission_denied") {
+        if (effectivePrecheck === "git_permission_denied") {
           const hasAny = yield* Effect.tryPromise({
             try: () => hasBlockedGitPermissionIssues(linearAuth),
             catch: (cause) => new ReceiverOperationError({ cause }),
@@ -492,7 +499,7 @@ const make = Effect.gen(function* () {
           if (!hasAny) {
             skipReason = "precheck: no Blocked + !git-permission-denied issues";
           }
-        } else if (action.precheck === "parent_all_children_terminal") {
+        } else if (effectivePrecheck === "parent_all_children_terminal") {
           if (!issueKey) {
             skipReason = "precheck: missing issueKey";
           } else {
@@ -503,6 +510,14 @@ const make = Effect.gen(function* () {
             if (!check.ready) {
               skipReason = `precheck: ${check.reason}`;
             }
+          }
+        } else if (effectivePrecheck === "review_not_already_approved" && issueKey) {
+          const fetched = yield* Effect.tryPromise({
+            try: () => fetchLinearIssue(linearAuth, issueKey),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }).pipe(Effect.orElseSucceed(() => null));
+          if (fetched && hasLatestReviewApproval(fetched.comments)) {
+            skipReason = "precheck: already approved, waiting for CI or !accepted";
           }
         }
         if (skipReason !== null) {

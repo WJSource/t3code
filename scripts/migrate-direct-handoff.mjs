@@ -76,7 +76,7 @@ for (const fileName of ruleFiles) {
         source: "linear",
         events: ["label_added", "status_changed"],
         when: {
-          state: ["Todo", "In Progress"],
+          state: ["Todo", "In Progress", "In Review"],
           has_labels: ["!review"],
         },
       },
