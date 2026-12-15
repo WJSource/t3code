@@ -208,6 +208,7 @@ const HANDOFF_SNIPPETS_BY_RULE = {
   "delegate-implement": `
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
+- **父单集成分支规则**：若上下文给出「目标合并分支（MR target_branch）」为父单集成分支（\`integration/<parent-id>\`），创建 MR 时 \`target_branch\` **必须**设为该集成分支，严禁直接提向 \`master\`。
 - 推送分支、创建/更新 MR 并将交付摘要写回 Linear 评论后，使用**单次** Linear API 更新直接完成交接，然后**立即结束 Turn**（严禁等待 GitLab CI 跑完）：
   - **交付完成**：一次性移除 \`!implement\` 并添加 \`!review\`（若原单残留 \`!running\`/\`!finished\` 一并移除）。
   - **遇故障需独立调查**：写明现象与证据后，一次性移除 \`!implement\` 并添加 \`!triage\`。
@@ -224,7 +225,7 @@ const HANDOFF_SNIPPETS_BY_RULE = {
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态。
 - **严禁**在本评审会话内自行调用 GitLab API 去 WIP、合并 MR、贴 \`!git-permission-denied\` 或把工单设为 \`Done\`（覆盖上文任何要求评审会话自行合单的旧指引）；合并与关单统一由 T3 Code 的 0 模型 \`route-review\` 使用本机 Maintainer Token 执行。
-- 若本单是父单（\`!game-system\` / \`!gameplay\`）：按对应父单 Skill 做整体验收核对，确认全部子单已终态且验收场景/技术契约齐备。
+- 若本单是父单（\`!game-system\` / \`!gameplay\`）：按对应父单 Skill 做整体验收核对，优先核验父单集成分支总 MR（\`integration/<parent-id> → master\`）、全部子单终态及验收场景/技术契约齐备。
 - 完成评审/验收后在 Linear 写明清晰结论（含 \`评审结论：Approve\` 或 \`评审结论：Request Changes\`），并立即结束 Turn：
   - **Approve**：保留 \`!review\` 标签不动，直接结束 Turn；T3 Code 会自动触发 \`route-review\` 在 CI 绿灯（及需要时的 \`!accepted\`）后去 WIP、合并 MR 并关单（无 MR 的父单会直接关单，需人工验收的会发钉钉提醒等 \`!accepted\`）。
   - **Request Changes（子单）**：使用**单次** Linear API 更新移除 \`!review\` 并添加 \`!implement\`。

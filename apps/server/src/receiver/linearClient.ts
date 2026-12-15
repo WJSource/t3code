@@ -57,7 +57,7 @@ interface RawIssueNode {
   readonly labels?: {
     readonly nodes: ReadonlyArray<{ readonly id: string; readonly name: string }>;
   } | null;
-  readonly parent?: { readonly id: string } | null;
+  readonly parent?: { readonly id: string; readonly identifier?: string | null } | null;
   readonly comments?: {
     readonly nodes: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>;
   } | null;
@@ -75,6 +75,7 @@ const toNormalizedIssue = (raw: RawIssueNode): NormalizedIssue => ({
   stateType: raw.state?.type ?? "",
   labels: (raw.labels?.nodes ?? []).map((l) => l.name),
   ...(raw.parent?.id !== undefined ? { parentId: raw.parent.id } : {}),
+  ...(raw.parent?.identifier ? { parentIdentifier: raw.parent.identifier } : {}),
 });
 
 export interface LinearIssueWithComments {
@@ -124,6 +125,7 @@ export const fetchLinearIssue = async (
           }
           parent {
             id
+            identifier
           }
           comments(first: 10) {
             nodes {
@@ -492,6 +494,7 @@ export const listRecentActiveLinearIssues = async (
             }
             parent {
               id
+              identifier
             }
           }
         }
@@ -541,6 +544,9 @@ export const isParentReadyForAcceptance = async (
   readonly reason: string;
   readonly parentId?: string;
   readonly parentIdentifier?: string;
+  readonly parentTitle?: string;
+  readonly parentDescription?: string;
+  readonly parentUrl?: string;
   readonly parentStateName?: string;
   readonly parentLabels?: ReadonlyArray<string>;
 }> => {
@@ -549,6 +555,9 @@ export const isParentReadyForAcceptance = async (
       readonly parent?: {
         readonly id: string;
         readonly identifier: string;
+        readonly title?: string | null;
+        readonly description?: string | null;
+        readonly url?: string | null;
         readonly archivedAt?: string | null;
         readonly state?: { readonly name: string; readonly type: string } | null;
         readonly labels?: {
@@ -570,6 +579,9 @@ export const isParentReadyForAcceptance = async (
           parent {
             id
             identifier
+            title
+            description
+            url
             archivedAt
             state {
               name
@@ -620,6 +632,9 @@ export const isParentReadyForAcceptance = async (
     reason: `parent_ready:${parent.identifier}`,
     parentId: parent.id,
     parentIdentifier: parent.identifier,
+    ...(parent.title ? { parentTitle: parent.title } : {}),
+    ...(parent.description ? { parentDescription: parent.description } : {}),
+    ...(parent.url ? { parentUrl: parent.url } : {}),
     ...(parent.state?.name ? { parentStateName: parent.state.name } : {}),
     parentLabels,
   };

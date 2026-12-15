@@ -11,8 +11,9 @@ import {
   setLinearIssueState,
   updateLinearIssueStateAndLabels,
 } from "./linearClient.ts";
+import { resolveRepoForText } from "./matcher.ts";
 import type { ReceiverSecrets } from "./ruleStore.ts";
-import type { NormalizedEvent, ReceiverScriptAction } from "./types.ts";
+import type { NormalizedEvent, ReceiverReposConfig, ReceiverScriptAction } from "./types.ts";
 
 export interface ScriptActionResult {
   readonly ok: boolean;
@@ -413,11 +414,128 @@ export const runReviewAutoMerge = async (
   return { ok: true, summary: `merged_and_closed:${mergedLabels.join(",")}` };
 };
 
+export const parentIntegrationBranchName = (parentIdentifier: string): string =>
+  `integration/${parentIdentifier.trim().toLowerCase()}`;
+
+export const ensureGitLabIntegrationBranch = async (
+  gitlabBase: string,
+  gitlabToken: string,
+  projectPath: string,
+  branchName: string,
+  defaultBranch = "master",
+): Promise<{ readonly ok: boolean; readonly created: boolean }> => {
+  const encodedProject = encodeURIComponent(projectPath);
+  const encodedBranch = encodeURIComponent(branchName);
+  const existing = await gitlabApiFetch<{ readonly name?: string }>(
+    gitlabBase,
+    gitlabToken,
+    `/projects/${encodedProject}/repository/branches/${encodedBranch}`,
+  );
+  if (existing.ok) {
+    return { ok: true, created: false };
+  }
+  const created = await gitlabApiFetch<{ readonly name?: string }>(
+    gitlabBase,
+    gitlabToken,
+    `/projects/${encodedProject}/repository/branches`,
+    {
+      method: "POST",
+      body: { branch: branchName, ref: defaultBranch },
+    },
+  );
+  return { ok: created.ok, created: created.ok };
+};
+
+export const ensureGitLabParentIntegrationMr = async (
+  gitlabBase: string,
+  gitlabToken: string,
+  projectPath: string,
+  params: {
+    readonly parentIdentifier: string;
+    readonly parentTitle: string;
+    readonly parentUrl?: string;
+    readonly branchName: string;
+    readonly defaultBranch: string;
+  },
+): Promise<{
+  readonly status: "created" | "existing" | "no_integration_branch" | "no_commits_ahead" | "error";
+  readonly mrUrl?: string;
+  readonly mrIid?: number;
+}> => {
+  const encodedProject = encodeURIComponent(projectPath);
+  const encodedBranch = encodeURIComponent(params.branchName);
+  const branchRes = await gitlabApiFetch<{ readonly name?: string }>(
+    gitlabBase,
+    gitlabToken,
+    `/projects/${encodedProject}/repository/branches/${encodedBranch}`,
+  );
+  if (!branchRes.ok) {
+    return { status: "no_integration_branch" };
+  }
+
+  const listRes = await gitlabApiFetch<
+    ReadonlyArray<{ readonly iid: number; readonly web_url?: string }>
+  >(
+    gitlabBase,
+    gitlabToken,
+    `/projects/${encodedProject}/merge_requests?state=opened&source_branch=${encodedBranch}&target_branch=${encodeURIComponent(params.defaultBranch)}`,
+  );
+  if (listRes.ok && Array.isArray(listRes.data) && listRes.data.length > 0) {
+    const existing = listRes.data[0]!;
+    return {
+      status: "existing",
+      ...(existing.web_url ? { mrUrl: existing.web_url } : {}),
+      mrIid: existing.iid,
+    };
+  }
+
+  const cmpRes = await gitlabApiFetch<{ readonly commits?: ReadonlyArray<unknown> }>(
+    gitlabBase,
+    gitlabToken,
+    `/projects/${encodedProject}/repository/compare?from=${encodeURIComponent(params.defaultBranch)}&to=${encodedBranch}`,
+  );
+  if (cmpRes.ok && (!cmpRes.data?.commits || cmpRes.data.commits.length === 0)) {
+    return { status: "no_commits_ahead" };
+  }
+
+  const createRes = await gitlabApiFetch<{ readonly iid: number; readonly web_url?: string }>(
+    gitlabBase,
+    gitlabToken,
+    `/projects/${encodedProject}/merge_requests`,
+    {
+      method: "POST",
+      body: {
+        source_branch: params.branchName,
+        target_branch: params.defaultBranch,
+        title: `${params.parentIdentifier} ${params.parentTitle}`.trim(),
+        description: [
+          "父单集成分支总 MR（由 T3 Code 自动创建）。",
+          ...(params.parentUrl ? [`- Linear: ${params.parentUrl}`] : []),
+          `- 集成分支: \`${params.branchName}\` → \`${params.defaultBranch}\``,
+        ].join("\n"),
+        remove_source_branch: true,
+      },
+    },
+  );
+  if (!createRes.ok || !createRes.data) {
+    return { status: "error" };
+  }
+  return {
+    status: "created",
+    ...(createRes.data.web_url ? { mrUrl: createRes.data.web_url } : {}),
+    mrIid: createRes.data.iid,
+  };
+};
+
 export const executeScriptAction = async (
   action: ReceiverScriptAction,
   event: NormalizedEvent,
   secrets: ReceiverSecrets,
-  options?: { readonly dedupeFile?: string; readonly nowIso?: string },
+  options?: {
+    readonly dedupeFile?: string;
+    readonly nowIso?: string;
+    readonly reposConfig?: ReceiverReposConfig;
+  },
 ): Promise<ScriptActionResult> => {
   const linearAuth = event.linearAuth ?? secrets.linear_api_key;
   const issueRef = event.issue?.id ?? event.issue?.identifier;
@@ -461,6 +579,39 @@ export const executeScriptAction = async (
       if (check.parentLabels?.includes("!review")) {
         return { ok: true, summary: `skipped:parent_already_in_review:${check.parentIdentifier}` };
       }
+
+      let mrSummary = "";
+      if (options?.reposConfig && secrets.gitlab_token) {
+        const parentText = `${check.parentTitle ?? ""}\n${check.parentDescription ?? ""}`;
+        const repo = resolveRepoForText(parentText, options.reposConfig);
+        if (repo) {
+          const branchName = parentIntegrationBranchName(check.parentIdentifier);
+          const defaultBranch = repo.default_branch ?? "master";
+          const mrRes = await ensureGitLabParentIntegrationMr(
+            options.reposConfig.gitlab_base,
+            secrets.gitlab_token,
+            repo.gitlab_path,
+            {
+              parentIdentifier: check.parentIdentifier,
+              parentTitle: check.parentTitle ?? check.parentIdentifier,
+              ...(check.parentUrl ? { parentUrl: check.parentUrl } : {}),
+              branchName,
+              defaultBranch,
+            },
+          );
+          if (mrRes.status === "created" && mrRes.mrUrl) {
+            await commentOnLinearIssue(
+              linearAuth,
+              check.parentId,
+              `【父单集成总 MR】${mrRes.mrUrl}\n全部子单已终态，已自动创建集成分支总 MR（\`${branchName}\` → \`${defaultBranch}\`）并切入 \`!review\` 整体验收。`,
+            );
+            mrSummary = `:mr_created!${mrRes.mrIid ?? ""}`;
+          } else if (mrRes.status === "existing" && mrRes.mrIid !== undefined) {
+            mrSummary = `:mr_existing!${mrRes.mrIid}`;
+          }
+        }
+      }
+
       const shouldMoveInProgress =
         check.parentStateName === "Todo" || check.parentStateName === "Backlog";
       const ok = await updateLinearIssueStateAndLabels(linearAuth, check.parentId, {
@@ -471,7 +622,7 @@ export const executeScriptAction = async (
       return {
         ok,
         summary: ok
-          ? `parent_entered_review:${check.parentIdentifier}`
+          ? `parent_entered_review:${check.parentIdentifier}${mrSummary}`
           : `parent_update_failed:${check.parentIdentifier}`,
       };
     }

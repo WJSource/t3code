@@ -124,6 +124,7 @@ export interface NormalizedIssue {
   readonly labels: ReadonlyArray<string>;
   readonly addedLabel?: string;
   readonly parentId?: string;
+  readonly parentIdentifier?: string;
 }
 
 export interface NormalizedEvent {

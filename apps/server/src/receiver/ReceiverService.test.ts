@@ -24,7 +24,11 @@ import {
   resolveRuleStorePaths,
   updateRuleOnDisk,
 } from "./ruleStore.ts";
-import { extractGitLabMrRefs, hasLatestReviewApproval } from "./scriptActions.ts";
+import {
+  extractGitLabMrRefs,
+  hasLatestReviewApproval,
+  parentIntegrationBranchName,
+} from "./scriptActions.ts";
 import { isDisallowedProvider, type ReceiverReposConfig, type ReceiverRule } from "./types.ts";
 
 const tmpDirs: Array<string> = [];
@@ -410,5 +414,6 @@ action:
         { body: "预审通过，等待 CI", createdAt: "2026-12-15T02:00:00Z" },
       ]),
     ).toBe(true);
+    expect(parentIntegrationBranchName("LAB-488")).toBe("integration/lab-488");
   });
 });

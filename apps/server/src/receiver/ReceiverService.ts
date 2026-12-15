@@ -63,9 +63,11 @@ import {
   updateRuleOnDisk,
 } from "./ruleStore.ts";
 import {
+  ensureGitLabIntegrationBranch,
   executeScriptAction,
   forwardToRemoteTarget,
   hasLatestReviewApproval,
+  parentIntegrationBranchName,
   runAssetGuardSync,
 } from "./scriptActions.ts";
 import {
@@ -365,6 +367,7 @@ const make = Effect.gen(function* () {
           executeScriptAction(scriptAction, event, secrets, {
             dedupeFile: NodePath.join(storePaths.automationsDir, "dingtalk-dedupe.json"),
             nowIso: startedAt,
+            reposConfig: loadReposConfigFromDisk(storePaths),
           }),
         catch: (cause) => new ReceiverOperationError({ cause }),
       }).pipe(
@@ -549,6 +552,21 @@ const make = Effect.gen(function* () {
     let workspaceRoot = reposConfig.default_workspace;
     let projectTitle = "t3-receiver-workspace";
     let workspaceStrategy: ThreadLaunch.ThreadLaunchWorkspaceStrategy = { type: "root" };
+    let parentIdentifierForBranch = event.issue?.parentIdentifier;
+    let resolvedTargetBranch: string | undefined;
+
+    if (!parentIdentifierForBranch && event.issue?.parentId) {
+      const linearAuth = event.linearAuth ?? loadSecretsFromDisk(storePaths).linear_api_key;
+      if (linearAuth) {
+        const parentInfo = yield* Effect.tryPromise({
+          try: () => fetchLinearIssue(linearAuth, event.issue!.parentId!),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(Effect.orElseSucceed(() => null));
+        if (parentInfo && !parentInfo.archived) {
+          parentIdentifierForBranch = parentInfo.issue.identifier;
+        }
+      }
+    }
 
     if (resolvedRepo && action.workspace !== "workspace") {
       yield* Effect.tryPromise({
@@ -558,8 +576,43 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.ignore);
       workspaceRoot = resolvedRepo.local_path;
       projectTitle = resolvedRepo.gitlab_path;
+      const defaultBranch = resolvedRepo.default_branch ?? "master";
+      resolvedTargetBranch = defaultBranch;
 
       if (action.workspace === "worktree" && issueKey) {
+        let baseRef = action.base_ref ?? `origin/${defaultBranch}`;
+        if (parentIdentifierForBranch) {
+          const integrationBranch = parentIntegrationBranchName(parentIdentifierForBranch);
+          const gitlabToken = loadSecretsFromDisk(storePaths).gitlab_token;
+          if (gitlabToken) {
+            const ensured = yield* Effect.tryPromise({
+              try: () =>
+                ensureGitLabIntegrationBranch(
+                  reposConfig.gitlab_base,
+                  gitlabToken,
+                  resolvedRepo.gitlab_path,
+                  integrationBranch,
+                  defaultBranch,
+                ),
+              catch: (cause) => new ReceiverOperationError({ cause }),
+            }).pipe(Effect.orElseSucceed(() => ({ ok: false, created: false })));
+            if (ensured.ok) {
+              const fetched = yield* Effect.tryPromise({
+                try: () =>
+                  execFileAsync(
+                    "git",
+                    ["-C", workspaceRoot, "fetch", "origin", integrationBranch],
+                    60_000,
+                  ),
+                catch: (cause) => new ReceiverOperationError({ cause }),
+              }).pipe(Effect.orElseSucceed(() => false));
+              if (fetched) {
+                baseRef = `origin/${integrationBranch}`;
+                resolvedTargetBranch = integrationBranch;
+              }
+            }
+          }
+        }
         const baseBranch = renderBranchName(action.branch_template, issueKey);
         const uniqueBranch = yield* Effect.tryPromise({
           try: () => resolveUniqueBranchName(workspaceRoot, baseBranch, runId),
@@ -567,7 +620,7 @@ const make = Effect.gen(function* () {
         }).pipe(Effect.orElseSucceed(() => baseBranch));
         workspaceStrategy = {
           type: "worktree",
-          baseRef: action.base_ref ?? `origin/${resolvedRepo.default_branch ?? "master"}`,
+          baseRef,
           branch: uniqueBranch,
           startFromOrigin: true,
         };
@@ -595,6 +648,14 @@ const make = Effect.gen(function* () {
       ...(event.issue?.url ? [`工单链接：${event.issue.url}`] : []),
       ...(resolvedSkills.length > 0 ? [`指定 Skills：${resolvedSkills.join(", ")}`] : []),
       ...(resolvedRepo ? [`目标 GitLab 仓库：${resolvedRepo.gitlab_path}`] : []),
+      ...(resolvedTargetBranch
+        ? [
+            parentIdentifierForBranch &&
+            resolvedTargetBranch === parentIntegrationBranchName(parentIdentifierForBranch)
+              ? `目标合并分支（MR target_branch）：${resolvedTargetBranch}（父单 ${parentIdentifierForBranch} 集成分支，子单 MR 必须提向此分支，严禁直接提向 ${resolvedRepo?.default_branch ?? "master"}）`
+              : `目标合并分支（MR target_branch）：${resolvedTargetBranch}`,
+          ]
+        : []),
       ...(action.workspace === "readonly_repo"
         ? [`本地只读仓库路径：${workspaceRoot}（请只读检查，严禁重新 git clone 或修改工作区）`]
         : []),
