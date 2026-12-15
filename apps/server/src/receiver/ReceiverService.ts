@@ -720,11 +720,10 @@ const make = Effect.gen(function* () {
     ),
 
     handleLegacyJob: Effect.fn("ReceiverService.handleLegacyJob")(
-      function* (rawBody, headers, isLoopback) {
+      function* (rawBody, headers, _isLoopback) {
         const secrets = loadSecretsFromDisk(storePaths);
         const auth = headers.authorization ?? "";
-        const fromCaddy = isLoopback && Boolean(headers["x-forwarded-for"] || headers.via);
-        if (!fromCaddy && secrets.receiver_token && auth !== `Bearer ${secrets.receiver_token}`) {
+        if (secrets.receiver_token && auth !== `Bearer ${secrets.receiver_token}`) {
           return { status: 401, body: { error: "unauthorized" } };
         }
 
