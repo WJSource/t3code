@@ -246,8 +246,11 @@ export const runReviewAutoMerge = async (
 ): Promise<ScriptActionResult> => {
   const linearAuth = event.linearAuth ?? secrets.linear_api_key;
   const issueRef = event.issue?.id ?? event.issue?.identifier ?? event.gitlab?.issueKey;
-  if (!linearAuth || !issueRef) {
-    return { ok: false, summary: "missing linear auth or issue ref" };
+  if (!issueRef) {
+    return { ok: true, summary: "skipped:no_issue_key" };
+  }
+  if (!linearAuth) {
+    return { ok: false, summary: "missing linear auth" };
   }
 
   const info = await fetchLinearIssue(linearAuth, issueRef);

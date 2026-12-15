@@ -20,7 +20,6 @@ const baseDir =
 
 const automationsDir = NodePath.join(baseDir, "automations");
 const rulesDir = NodePath.join(automationsDir, "rules");
-const promptsDir = NodePath.join(automationsDir, "prompts");
 const archiveDir = NodePath.join(rulesDir, "_retired");
 
 const OBSOLETE_RULE_IDS = new Set([
@@ -130,6 +129,9 @@ for (const fileName of ruleFiles) {
     if (rule.action?.on_failure?.remove_label === "!running") {
       delete rule.action.on_failure.remove_label;
     }
+    if (rule.id === "delegate-implement" && (rule.action?.timeout_s ?? 0) < 2700) {
+      rule.action.timeout_s = 2700;
+    }
     if (rule.action?.type === "thread" || rule.action?.type === "remote_target") {
       rule.action.auto_set_in_progress = true;
     }
@@ -167,33 +169,33 @@ if (!dryRun) {
   NodeFS.writeFileSync(gitlabReviewRulePath, YAML.stringify(gitlabReviewRule), "utf8");
 }
 
-const HANDOFF_SNIPPETS = {
-  "delegate_plan.md": `
-## 阶段交接（直连无分流，已移除 !running / !finished）
-- 严禁再添加或依赖 \`!running\` / \`!finished\` 标签；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
+const HANDOFF_SNIPPETS_BY_RULE = {
+  "delegate-plan": `
+## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
+- **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
 - 规划完成并写回原单评论后，使用**单次** Linear API 更新直接完成阶段交接，然后立即结束 Turn：
   - **直接实施**：一次性移除 \`!plan\` 并添加 \`!implement\`（保留其他标签）。
   - **拆分子单**：若工单带 \`!milestone-auto\` 或方案已确认，直接按 \`work-breakdown\` 建好子单后移除 \`!plan\`；需人工拍板时保留 \`!plan\` 并将状态设为 \`Blocked\`。
   - **需独立调查**：写明故障现象与待查问题后，一次性移除 \`!plan\` 并添加 \`!triage\`。
 `,
-  "delegate_implement.md": `
-## 阶段交接（直连无分流，已移除 !running / !finished）
-- 严禁再添加或依赖 \`!running\` / \`!finished\` 标签；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
-- 推送分支、创建/更新 MR 并将交付摘要写回 Linear 评论后，使用**单次** Linear API 更新直接完成交接，然后**立即结束 Turn**（勿等待 CI）：
-  - **交付完成**：一次性移除 \`!implement\` 并添加 \`!review\`。
+  "delegate-implement": `
+## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
+- **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
+- 推送分支、创建/更新 MR 并将交付摘要写回 Linear 评论后，使用**单次** Linear API 更新直接完成交接，然后**立即结束 Turn**（严禁等待 GitLab CI 跑完）：
+  - **交付完成**：一次性移除 \`!implement\` 并添加 \`!review\`（若原单残留 \`!running\`/\`!finished\` 一并移除）。
   - **遇故障需独立调查**：写明现象与证据后，一次性移除 \`!implement\` 并添加 \`!triage\`。
   - **需人工决策/缺权限**：写明阻塞原因并将状态设为 \`Blocked\`（保留 \`!implement\`）。
 `,
-  "delegate_triage.md": `
-## 阶段交接（直连无分流，已移除 !running / !finished）
-- 严禁再添加或依赖 \`!running\` / \`!finished\` 标签；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
+  "delegate-triage": `
+## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
+- **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
 - 根因与修复方案写回 Linear 评论后，使用**单次** Linear API 更新直接交接，然后立即结束 Turn：
   - **明确可修**：一次性移除 \`!triage\` 并添加 \`!implement\`（或需重规划则添加 \`!plan\`，若已无问题待复核则添加 \`!review\`）。
   - **需人工处理/外部依赖**：保留 \`!triage\` 并将状态设为 \`Blocked\`。
 `,
-  "local_review.md": `
-## 阶段交接（直连无分流，已移除 !running / !finished）
-- 严禁再添加或依赖 \`!running\` / \`!finished\` 标签；T3 Code 已自动管理运行态。
+  "local-review": `
+## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
+- **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态。
 - 完成评审后在 Linear 写明清晰结论（含 \`评审结论：Approve\` 或 \`评审结论：Request Changes\`），并立即结束 Turn：
   - **Approve**：保留 \`!review\` 标签不动，T3 Code 会自动运行 0 模型 \`route-review\` 脚本在 CI 绿灯（及需要时的 \`!accepted\`）后自动去 WIP、合并 MR 并关单。
   - **Request Changes**：使用**单次** Linear API 更新移除 \`!review\` 并添加 \`!implement\`。
@@ -201,20 +203,29 @@ const HANDOFF_SNIPPETS = {
 `,
 };
 
-const MARKER = "## 阶段交接（直连无分流，已移除 !running / !finished）";
-if (NodeFS.existsSync(promptsDir)) {
-  for (const [fileName, snippet] of Object.entries(HANDOFF_SNIPPETS)) {
-    const fullPath = NodePath.join(promptsDir, fileName);
-    if (!NodeFS.existsSync(fullPath)) continue;
-    const current = NodeFS.readFileSync(fullPath, "utf8");
-    if (current.includes(MARKER)) {
-      log(`prompt already migrated: ${fileName}`);
-      continue;
-    }
-    log(`append direct-handoff instructions to prompt: ${fileName}`);
-    if (!dryRun) {
-      NodeFS.writeFileSync(fullPath, `${current.trimEnd()}\n\n${snippet.trim()}\n`, "utf8");
-    }
+const MARKER = "## 阶段交接（直连无分流，已移除 !running / !finished";
+const migratedPrompts = new Set();
+for (const fileName of NodeFS.readdirSync(rulesDir).filter(
+  (f) => f.endsWith(".yaml") || f.endsWith(".yml"),
+)) {
+  const rule = YAML.parse(NodeFS.readFileSync(NodePath.join(rulesDir, fileName), "utf8"));
+  if (!rule || typeof rule.id !== "string") continue;
+  const snippet = HANDOFF_SNIPPETS_BY_RULE[rule.id];
+  const promptRel = rule.action?.prompt_file;
+  if (!snippet || typeof promptRel !== "string") continue;
+  const fullPath = NodePath.isAbsolute(promptRel)
+    ? promptRel
+    : NodePath.join(automationsDir, promptRel);
+  if (migratedPrompts.has(fullPath) || !NodeFS.existsSync(fullPath)) continue;
+  migratedPrompts.add(fullPath);
+  const current = NodeFS.readFileSync(fullPath, "utf8");
+  if (current.includes(MARKER)) {
+    log(`prompt already migrated: ${promptRel}`);
+    continue;
+  }
+  log(`append direct-handoff instructions to prompt: ${promptRel}`);
+  if (!dryRun) {
+    NodeFS.writeFileSync(fullPath, `${current.trimEnd()}\n\n${snippet.trim()}\n`, "utf8");
   }
 }
 
