@@ -147,7 +147,9 @@ export const executeScriptAction = async (
   const linearAuth = event.linearAuth ?? secrets.linear_api_key;
   const issueRef = event.issue?.id ?? event.issue?.identifier;
 
-  switch (action.script) {
+  const scriptName = action.script ?? (action as { readonly kind?: string }).kind;
+
+  switch (scriptName) {
     case "asset_guard":
       return runAssetGuardSync(event);
 
@@ -223,5 +225,11 @@ export const executeScriptAction = async (
         summary: (proc.stdout || proc.stderr || `rc=${proc.status ?? -1}`).trim().slice(0, 300),
       };
     }
+
+    default:
+      return {
+        ok: false,
+        summary: `unknown script action: ${String(scriptName ?? "")}`,
+      };
   }
 };
