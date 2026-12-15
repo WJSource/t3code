@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import {
   commentOnLinearIssue,
   fetchLinearIssue,
+  isParentReadyForAcceptance,
   moveUnblockedDownstreamToTodo,
   setLinearIssueState,
   updateLinearIssueStateAndLabels,
@@ -443,6 +444,35 @@ export const executeScriptAction = async (
       return {
         ok: true,
         summary: moved.length > 0 ? `moved_to_todo:${moved.join(",")}` : "no_unblocked_downstream",
+      };
+    }
+
+    case "linear_parent_enter_review": {
+      if (!linearAuth || !issueRef) {
+        return { ok: false, summary: "missing linear auth or issue ref" };
+      }
+      const check = await isParentReadyForAcceptance(linearAuth, issueRef);
+      if (!check.ready || !check.parentId || !check.parentIdentifier) {
+        return { ok: true, summary: `skipped:${check.reason}` };
+      }
+      if (check.parentStateName === "Blocked") {
+        return { ok: true, summary: `skipped:parent_blocked:${check.parentIdentifier}` };
+      }
+      if (check.parentLabels?.includes("!review")) {
+        return { ok: true, summary: `skipped:parent_already_in_review:${check.parentIdentifier}` };
+      }
+      const shouldMoveInProgress =
+        check.parentStateName === "Todo" || check.parentStateName === "Backlog";
+      const ok = await updateLinearIssueStateAndLabels(linearAuth, check.parentId, {
+        ...(shouldMoveInProgress ? { stateName: "In Progress" } : {}),
+        addLabels: ["!review"],
+        removeLabels: ["!plan", "!implement", "!triage", "!running", "!finished"],
+      });
+      return {
+        ok,
+        summary: ok
+          ? `parent_entered_review:${check.parentIdentifier}`
+          : `parent_update_failed:${check.parentIdentifier}`,
       };
     }
 

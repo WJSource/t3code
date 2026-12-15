@@ -536,14 +536,21 @@ export const hasBlockedGitPermissionIssues = async (authHeader: string): Promise
 export const isParentReadyForAcceptance = async (
   authHeader: string,
   childRef: string,
-): Promise<{ readonly ready: boolean; readonly reason: string }> => {
+): Promise<{
+  readonly ready: boolean;
+  readonly reason: string;
+  readonly parentId?: string;
+  readonly parentIdentifier?: string;
+  readonly parentStateName?: string;
+  readonly parentLabels?: ReadonlyArray<string>;
+}> => {
   const data = await graphql<{
     readonly issue: {
       readonly parent?: {
         readonly id: string;
         readonly identifier: string;
         readonly archivedAt?: string | null;
-        readonly state?: { readonly type: string } | null;
+        readonly state?: { readonly name: string; readonly type: string } | null;
         readonly labels?: {
           readonly nodes: ReadonlyArray<{ readonly name: string }>;
         } | null;
@@ -565,6 +572,7 @@ export const isParentReadyForAcceptance = async (
             identifier
             archivedAt
             state {
+              name
               type
             }
             labels(first: 30) {
@@ -607,5 +615,12 @@ export const isParentReadyForAcceptance = async (
   if (!allTerminal) {
     return { ready: false, reason: `parent_children_remaining:${parent.identifier}` };
   }
-  return { ready: true, reason: `parent_ready:${parent.identifier}` };
+  return {
+    ready: true,
+    reason: `parent_ready:${parent.identifier}`,
+    parentId: parent.id,
+    parentIdentifier: parent.identifier,
+    ...(parent.state?.name ? { parentStateName: parent.state.name } : {}),
+    parentLabels,
+  };
 };

@@ -31,6 +31,7 @@ export interface ReceiverTrigger {
 export type ReceiverScriptName =
   | "linear_set_in_progress"
   | "linear_downstream_todo"
+  | "linear_parent_enter_review"
   | "dingtalk_notify"
   | "asset_guard"
   | "review_auto_merge"

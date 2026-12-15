@@ -92,6 +92,32 @@ for (const fileName of ruleFiles) {
     continue;
   }
 
+  if (rule.id === "parent-acceptance") {
+    const updated = {
+      id: "parent-acceptance",
+      name: "Linear · 子单完成自动推进父单进入 !review（0 模型）",
+      enabled: true,
+      description:
+        "0 模型确定性规则：子单变为 Done 且父单所有子单均已终态时，自动给父单原子添加 !review，交由统一的 local-review → route-review 闭环整体验收与关单。",
+      trigger: {
+        source: "linear",
+        events: ["status_changed"],
+        when: {
+          state: "Done",
+        },
+      },
+      action: {
+        type: "script",
+        script: "linear_parent_enter_review",
+      },
+    };
+    log(`rewrite parent-acceptance -> 0-model script linear_parent_enter_review (${fileName})`);
+    if (!dryRun) {
+      NodeFS.writeFileSync(fullPath, YAML.stringify(updated), "utf8");
+    }
+    continue;
+  }
+
   if (rule.id === "dingtalk-notify") {
     let changed = false;
     if (rule.trigger?.when?.added_label) {
@@ -198,16 +224,11 @@ const HANDOFF_SNIPPETS_BY_RULE = {
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态。
 - **严禁**在本评审会话内自行调用 GitLab API 去 WIP、合并 MR、贴 \`!git-permission-denied\` 或把工单设为 \`Done\`（覆盖上文任何要求评审会话自行合单的旧指引）；合并与关单统一由 T3 Code 的 0 模型 \`route-review\` 使用本机 Maintainer Token 执行。
-- 完成评审后在 Linear 写明清晰结论（含 \`评审结论：Approve\` 或 \`评审结论：Request Changes\`），并立即结束 Turn：
-  - **Approve**：保留 \`!review\` 标签不动，直接结束 Turn；T3 Code 会自动触发 \`route-review\` 在 CI 绿灯（及需要时的 \`!accepted\`）后去 WIP、合并 MR 并关单。
-  - **Request Changes**：使用**单次** Linear API 更新移除 \`!review\` 并添加 \`!implement\`。
-  - **需人工裁决**：保留 \`!review\` 并将状态设为 \`Blocked\`。
-`,
-  "parent-acceptance": `
-## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
-- **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）。
-- 验收通过且满足关单条件时：写回验收结论并将父单设为 \`Done\`，然后立即结束 Turn。
-- **防静默卡住**：若发现未关单缺口、需补单或需人工介入而无法关单，写明缺口与恢复条件后**必须将父单状态设为 \`Blocked\`**（自动触发钉钉提醒），**严禁**将父单静默留在 \`In Progress\`，然后立即结束 Turn。
+- 若本单是父单（\`!game-system\` / \`!gameplay\`）：按对应父单 Skill 做整体验收核对，确认全部子单已终态且验收场景/技术契约齐备。
+- 完成评审/验收后在 Linear 写明清晰结论（含 \`评审结论：Approve\` 或 \`评审结论：Request Changes\`），并立即结束 Turn：
+  - **Approve**：保留 \`!review\` 标签不动，直接结束 Turn；T3 Code 会自动触发 \`route-review\` 在 CI 绿灯（及需要时的 \`!accepted\`）后去 WIP、合并 MR 并关单（无 MR 的父单会直接关单，需人工验收的会发钉钉提醒等 \`!accepted\`）。
+  - **Request Changes（子单）**：使用**单次** Linear API 更新移除 \`!review\` 并添加 \`!implement\`。
+  - **未关单缺口 / 需人工裁决（防静默卡住）**：写明缺口与恢复条件后，保留 \`!review\` 并**必须将状态设为 \`Blocked\`**（自动触发钉钉提醒），严禁静默留在 \`In Progress\`。
 `,
 };
 
