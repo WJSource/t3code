@@ -495,7 +495,7 @@ export const layerBrowserApiCors = Layer.unwrap(
     // Credentialed dev requests need explicit Vite/Electron origins; originless desktop/native
     // requests and packaged servers use the non-credentialed wildcard.
     const wildcardCors = HttpMiddleware.cors({
-      allowedMethods: browserApiCorsAllowedMethods,
+      allowedMethods: [...browserApiCorsAllowedMethods, "PATCH"],
       allowedHeaders: browserApiCorsAllowedHeaders,
       exposedHeaders: browserApiCorsExposedHeaders,
       maxAge: 600,
@@ -504,7 +504,7 @@ export const layerBrowserApiCors = Layer.unwrap(
       ? HttpMiddleware.cors({
           allowedOrigins: [devOrigin, ...DESKTOP_RENDERER_ORIGINS, ...config.devAllowedOrigins],
           credentials: true,
-          allowedMethods: browserApiCorsAllowedMethods,
+          allowedMethods: [...browserApiCorsAllowedMethods, "PATCH"],
           allowedHeaders: browserApiCorsAllowedHeaders,
           exposedHeaders: browserApiCorsExposedHeaders,
           maxAge: 600,
