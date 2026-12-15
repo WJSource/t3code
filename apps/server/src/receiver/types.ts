@@ -67,7 +67,17 @@ export interface ReceiverThreadAction {
   readonly on_failure?: ReceiverThreadOnFailure;
 }
 
-export type ReceiverAction = ReceiverScriptAction | ReceiverThreadAction;
+export interface ReceiverRemoteTargetAction {
+  readonly type: "remote_target";
+  readonly url: string;
+  readonly rule_id: string;
+  readonly timeout_s?: number;
+}
+
+export type ReceiverAction =
+  | ReceiverScriptAction
+  | ReceiverThreadAction
+  | ReceiverRemoteTargetAction;
 
 export interface ReceiverRule {
   readonly id: string;

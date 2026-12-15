@@ -274,3 +274,33 @@ export const executeScriptAction = async (
       };
   }
 };
+
+export const forwardToRemoteTarget = async (params: {
+  readonly url: string;
+  readonly ruleId: string;
+  readonly issueKey?: string;
+  readonly source: string;
+  readonly eventType: string;
+  readonly receiverToken?: string;
+  readonly timeoutSeconds?: number;
+}): Promise<{ readonly ok: boolean; readonly status: number; readonly body: string }> => {
+  const targetBase = params.url.replace(/\/+$/u, "");
+  const endpoint = `${targetBase}/v1/automations/${encodeURIComponent(params.ruleId)}/run`;
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(params.receiverToken ? { Authorization: `Bearer ${params.receiverToken}` } : {}),
+  };
+  // oxlint-disable-next-line effecttsgo/global-fetch -- LAN worker forwarding HTTP boundary
+  const resp = await fetch(endpoint, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      ...(params.issueKey !== undefined ? { issueKey: params.issueKey } : {}),
+      source: params.source,
+      eventType: params.eventType,
+    }),
+    signal: AbortSignal.timeout((params.timeoutSeconds ?? 15) * 1000),
+  });
+  const text = await resp.text();
+  return { ok: resp.ok, status: resp.status, body: text.slice(0, 300) };
+};

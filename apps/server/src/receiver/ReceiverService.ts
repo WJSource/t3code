@@ -54,7 +54,7 @@ import {
   resolveRuleStorePaths,
   updateRuleOnDisk,
 } from "./ruleStore.ts";
-import { executeScriptAction, runAssetGuardSync } from "./scriptActions.ts";
+import { executeScriptAction, forwardToRemoteTarget, runAssetGuardSync } from "./scriptActions.ts";
 import {
   isDisallowedProvider,
   type NormalizedEvent,
@@ -67,7 +67,20 @@ import {
 const IDEM_TTL_MS = 10 * 60 * 1000;
 const FALLBACK_TTL_MS = 15 * 60 * 1000;
 const RECONCILE_INTERVAL = Duration.minutes(2);
-const MAX_CONCURRENCY = 4;
+const DEFAULT_MAX_CONCURRENCY = 4;
+
+const resolveMaxConcurrency = (): number => {
+  const raw = Number(process.env.T3_RECEIVER_MAX_CONCURRENCY ?? "");
+  if (Number.isFinite(raw) && raw >= 1 && raw <= 16) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_MAX_CONCURRENCY;
+};
+
+const isReconcilerDisabled = (): boolean => {
+  const raw = (process.env.T3_RECEIVER_DISABLE_RECONCILER ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+};
 
 const JsonRecordSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 
@@ -172,7 +185,9 @@ const make = Effect.gen(function* () {
   const storePaths = resolveRuleStorePaths(config.baseDir);
   ensureRuleStoreDirs(storePaths);
 
-  const semaphore = yield* Semaphore.make(MAX_CONCURRENCY);
+  const maxConcurrency = resolveMaxConcurrency();
+  const reconcilerDisabled = isReconcilerDisabled();
+  const semaphore = yield* Semaphore.make(maxConcurrency);
   const seenIdem = new Map<string, { readonly ts: number; readonly runId: string }>();
   const cloudFallbackUntil = new Map<string, number>();
   const failureBackoff = new Map<string, { readonly count: number; readonly until: number }>();
@@ -342,6 +357,50 @@ const make = Effect.gen(function* () {
         ...(issueUrl !== undefined ? { issueUrl } : {}),
         status: res.ok ? "completed" : res.fallbackCloud ? "fallback_cloud" : "failed",
         summary: res.summary,
+        startedAt,
+        finishedAt: yield* nowIso,
+      };
+      appendRunRecord(storePaths, record);
+      return record;
+    }
+
+    if (rule.action.type === "remote_target") {
+      const secrets = loadSecretsFromDisk(storePaths);
+      const remoteAction = rule.action;
+      const targetBase = remoteAction.url.replace(/\/+$/u, "");
+      const forwardRes = yield* Effect.tryPromise({
+        try: () =>
+          forwardToRemoteTarget({
+            url: remoteAction.url,
+            ruleId: remoteAction.rule_id,
+            ...(issueKey !== undefined ? { issueKey } : {}),
+            source: event.source,
+            eventType: event.eventType,
+            ...(secrets.receiver_token !== undefined
+              ? { receiverToken: secrets.receiver_token }
+              : {}),
+            ...(remoteAction.timeout_s !== undefined
+              ? { timeoutSeconds: remoteAction.timeout_s }
+              : {}),
+          }),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(
+        Effect.catch((err) =>
+          Effect.succeed({ ok: false, status: 0, body: String(err.cause).slice(0, 300) }),
+        ),
+      );
+      const record: ReceiverRunRecord = {
+        runId,
+        ruleId: rule.id,
+        ruleName: rule.name,
+        source: event.source,
+        eventType: event.eventType,
+        ...(issueKey !== undefined ? { issueKey } : {}),
+        ...(issueUrl !== undefined ? { issueUrl } : {}),
+        status: forwardRes.ok ? "completed" : "failed",
+        summary: forwardRes.ok
+          ? `forwarded -> ${targetBase} (${remoteAction.rule_id})`
+          : `forward failed (HTTP ${forwardRes.status}): ${forwardRes.body}`,
         startedAt,
         finishedAt: yield* nowIso,
       };
@@ -691,7 +750,8 @@ const make = Effect.gen(function* () {
           rules_total: rules.length,
           rules_enabled: rules.filter((r) => r.enabled).length,
           running: runningCount,
-          max_concurrency: MAX_CONCURRENCY,
+          max_concurrency: maxConcurrency,
+          reconciler_enabled: !reconcilerDisabled,
           automations_dir: storePaths.automationsDir,
         };
       }),
@@ -890,8 +950,10 @@ const make = Effect.gen(function* () {
     reconcileLinearOnce,
 
     startBackgroundLoops: Effect.fn("ReceiverService.startBackgroundLoops")(function* () {
-      yield* reconcileLinearOnce().pipe(
-        Effect.andThen(runScheduleTick()),
+      const tick = reconcilerDisabled
+        ? runScheduleTick()
+        : reconcileLinearOnce().pipe(Effect.andThen(runScheduleTick()));
+      yield* tick.pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Receiver background reconcile tick failed", { cause }),
         ),

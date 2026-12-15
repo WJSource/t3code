@@ -35,6 +35,12 @@ interface AutomationRule {
         readonly workspace: string;
         readonly prompt_file: string;
         readonly timeout_s?: number;
+      }
+    | {
+        readonly type: "remote_target";
+        readonly url: string;
+        readonly rule_id: string;
+        readonly timeout_s?: number;
       };
 }
 
@@ -397,6 +403,12 @@ export function AutomationsPage() {
                     ) : rule.action.type === "script" ? (
                       <span className="text-muted-foreground">
                         <code>{rule.action.kind}</code>
+                      </span>
+                    ) : rule.action.type === "remote_target" ? (
+                      <span className="text-muted-foreground">
+                        <code>
+                          {rule.action.url} → {rule.action.rule_id}
+                        </code>
                       </span>
                     ) : null}
 
