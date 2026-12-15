@@ -58,6 +58,14 @@ interface RawIssueNode {
     readonly nodes: ReadonlyArray<{ readonly id: string; readonly name: string }>;
   } | null;
   readonly parent?: { readonly id: string; readonly identifier?: string | null } | null;
+  readonly children?: {
+    readonly nodes: ReadonlyArray<{
+      readonly identifier: string;
+      readonly title: string;
+      readonly archivedAt?: string | null;
+      readonly state?: { readonly name: string; readonly type: string } | null;
+    }>;
+  } | null;
   readonly comments?: {
     readonly nodes: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>;
   } | null;
@@ -81,6 +89,12 @@ const toNormalizedIssue = (raw: RawIssueNode): NormalizedIssue => ({
 export interface LinearIssueWithComments {
   readonly issue: NormalizedIssue;
   readonly comments: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>;
+  readonly children?: ReadonlyArray<{
+    readonly identifier: string;
+    readonly title: string;
+    readonly stateName: string;
+    readonly stateType: string;
+  }>;
   readonly stateIds: Readonly<Record<string, string>>;
   readonly labelIds: Readonly<Record<string, string>>;
   readonly archived: boolean;
@@ -127,6 +141,17 @@ export const fetchLinearIssue = async (
             id
             identifier
           }
+          children(first: 30) {
+            nodes {
+              identifier
+              title
+              archivedAt
+              state {
+                name
+                type
+              }
+            }
+          }
           comments(first: 10) {
             nodes {
               body
@@ -147,9 +172,18 @@ export const fetchLinearIssue = async (
   for (const lbl of data.issue.labels?.nodes ?? []) {
     labelIds[lbl.name] = lbl.id;
   }
+  const children = (data.issue.children?.nodes ?? [])
+    .filter((c) => !c.archivedAt)
+    .map((c) => ({
+      identifier: c.identifier,
+      title: c.title,
+      stateName: c.state?.name ?? "",
+      stateType: c.state?.type ?? "",
+    }));
   return {
     issue: toNormalizedIssue(data.issue),
     comments: data.issue.comments?.nodes ?? [],
+    ...(children.length > 0 ? { children } : {}),
     stateIds,
     labelIds,
     archived: Boolean(data.issue.archivedAt),

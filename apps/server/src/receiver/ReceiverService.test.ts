@@ -27,6 +27,7 @@ import {
 import {
   extractGitLabMrRefs,
   hasLatestReviewApproval,
+  isTimedOutDeliveryAlreadyCompleted,
   parentIntegrationBranchName,
 } from "./scriptActions.ts";
 import { isDisallowedProvider, type ReceiverReposConfig, type ReceiverRule } from "./types.ts";
@@ -415,5 +416,30 @@ action:
       ]),
     ).toBe(true);
     expect(parentIntegrationBranchName("LAB-488")).toBe("integration/lab-488");
+
+    expect(
+      isTimedOutDeliveryAlreadyCompleted("local-review", "2026-12-15T12:57:53.000Z", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!review"],
+        comments: [{ body: "评审结论：Approve", createdAt: "2026-12-15T13:11:44.000Z" }],
+      }),
+    ).toBe(true);
+    expect(
+      isTimedOutDeliveryAlreadyCompleted("local-review", "2026-12-15T12:57:53.000Z", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!review"],
+        comments: [{ body: "评审结论：Approve", createdAt: "2026-12-15T12:00:00.000Z" }],
+      }),
+    ).toBe(false);
+    expect(
+      isTimedOutDeliveryAlreadyCompleted("delegate-implement", "2026-12-15T12:00:00.000Z", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!review"],
+        comments: [],
+      }),
+    ).toBe(true);
   });
 });

@@ -63,10 +63,12 @@ import {
   updateRuleOnDisk,
 } from "./ruleStore.ts";
 import {
+  buildReviewPrefetchContext,
   ensureGitLabIntegrationBranch,
   executeScriptAction,
   forwardToRemoteTarget,
   hasLatestReviewApproval,
+  isTimedOutDeliveryAlreadyCompleted,
   parentIntegrationBranchName,
   runAssetGuardSync,
 } from "./scriptActions.ts";
@@ -661,9 +663,28 @@ const make = Effect.gen(function* () {
         : []),
       "请严格按以上指令执行并输出简短结果摘要。",
     ];
+    let reviewPrefetchBlock: string | null = null;
+    if (rule.id === "local-review" && event.issue) {
+      const secrets = loadSecretsFromDisk(storePaths);
+      const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+      if (linearAuth) {
+        reviewPrefetchBlock = yield* Effect.tryPromise({
+          try: () =>
+            buildReviewPrefetchContext({
+              linearAuth,
+              issueRef: event.issue!.id,
+              ...(secrets.gitlab_token ? { gitlabToken: secrets.gitlab_token } : {}),
+              gitlabBase: reposConfig.gitlab_base,
+            }),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(Effect.orElseSucceed(() => null));
+      }
+    }
+
     const fullPrompt = [
       ...(skillBlock ? [skillBlock, "---"] : []),
       promptBody,
+      ...(reviewPrefetchBlock ? ["---", reviewPrefetchBlock] : []),
       "---",
       ctxLines.join("\n"),
     ].join("\n\n");
@@ -783,15 +804,53 @@ const make = Effect.gen(function* () {
         timeoutMs,
       });
 
-      const succeeded =
-        !waited.timedOut && waited.run !== null && waited.run.status === "completed";
+      let succeeded = !waited.timedOut && waited.run !== null && waited.run.status === "completed";
+      let recoveredAfterTimeout = false;
+
+      if (waited.timedOut) {
+        yield* orchestrator
+          .dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`receiver:stop:${runId}`),
+            threadId: launched.threadId,
+            stopDelegatedTasks: true,
+            reason: `Receiver automation timeout after ${action.timeout_s ?? 600}s`,
+          })
+          .pipe(Effect.ignore);
+
+        if (event.issue) {
+          const linearAuth = event.linearAuth ?? loadSecretsFromDisk(storePaths).linear_api_key;
+          if (linearAuth) {
+            const latest = yield* Effect.tryPromise({
+              try: () => fetchLinearIssue(linearAuth, event.issue!.id),
+              catch: (cause) => new ReceiverOperationError({ cause }),
+            }).pipe(Effect.orElseSucceed(() => null));
+            if (
+              latest &&
+              !latest.archived &&
+              isTimedOutDeliveryAlreadyCompleted(rule.id, startedAt, {
+                stateName: latest.issue.stateName,
+                stateType: latest.issue.stateType,
+                labels: latest.issue.labels,
+                comments: latest.comments,
+              })
+            ) {
+              succeeded = true;
+              recoveredAfterTimeout = true;
+            }
+          }
+        }
+      }
+
       const finishedRecord: ReceiverRunRecord = {
         ...queuedRecord,
         threadId: launched.threadId,
         status: succeeded ? "completed" : "failed",
-        summary: waited.timedOut
-          ? `Timed out after ${action.timeout_s ?? 600}s`
-          : `Run ended with status=${waited.run?.status ?? "unknown"}`,
+        summary: recoveredAfterTimeout
+          ? `Timed out after ${action.timeout_s ?? 600}s (recovered: delivery already completed in Linear)`
+          : waited.timedOut
+            ? `Timed out after ${action.timeout_s ?? 600}s`
+            : `Run ended with status=${waited.run?.status ?? "unknown"}`,
         finishedAt: yield* nowIso,
       };
       appendRunRecord(storePaths, finishedRecord);

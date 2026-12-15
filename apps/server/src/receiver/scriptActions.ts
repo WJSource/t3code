@@ -414,6 +414,126 @@ export const runReviewAutoMerge = async (
   return { ok: true, summary: `merged_and_closed:${mergedLabels.join(",")}` };
 };
 
+export const buildReviewPrefetchContext = async (params: {
+  readonly linearAuth: string;
+  readonly issueRef: string;
+  readonly gitlabToken?: string;
+  readonly gitlabBase?: string;
+}): Promise<string | null> => {
+  try {
+    const info = await fetchLinearIssue(params.linearAuth, params.issueRef);
+    if (!info || info.archived) return null;
+    const { issue, comments, children } = info;
+    const lines: Array<string> = [
+      "## 预取评审上下文（T3 Code 0 模型自动收集，避免重复调 API 查基础信息）",
+      `- 工单：${issue.identifier}｜状态：\`${issue.stateName}\`｜标签：${issue.labels.join(", ") || "无"}${issue.parentIdentifier ? `｜父单：${issue.parentIdentifier}` : ""}`,
+    ];
+    if (issue.description.trim()) {
+      lines.push(`- 工单正文摘要：\n${issue.description.trim().slice(0, 1000)}`);
+    }
+    if (children && children.length > 0) {
+      lines.push(
+        `- 子单状态（${children.length}）：\n${children.map((c) => `  - ${c.identifier} [${c.stateName}] ${c.title}`).join("\n")}`,
+      );
+    }
+    const recentComments = [...comments]
+      .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .slice(-3);
+    if (recentComments.length > 0) {
+      lines.push(
+        `- 最近评论（${recentComments.length}）：\n${recentComments
+          .map((c) => `  - [${c.createdAt}] ${c.body.trim().slice(0, 450).replaceAll("\n", " ")}`)
+          .join("\n")}`,
+      );
+    }
+
+    const textBlob = [issue.description, ...comments.map((c) => c.body)].join("\n");
+    const mrRefs = extractGitLabMrRefs(textBlob).slice(-2);
+    if (mrRefs.length > 0 && params.gitlabToken) {
+      const glBase = params.gitlabBase ?? "http://192.168.0.11";
+      const mrSummaries: Array<string> = [];
+      for (const mrRef of mrRefs) {
+        const enc = encodeURIComponent(mrRef.projectPath);
+        const mrRes = await gitlabApiFetch<{
+          readonly iid: number;
+          readonly state: string;
+          readonly title: string;
+          readonly source_branch?: string;
+          readonly target_branch?: string;
+          readonly sha?: string;
+          readonly merge_status?: string;
+          readonly work_in_progress?: boolean;
+          readonly web_url?: string;
+        }>(glBase, params.gitlabToken, `/projects/${enc}/merge_requests/${mrRef.iid}`);
+        if (!mrRes.ok || !mrRes.data) continue;
+        const mr = mrRes.data;
+        let pipeText = "unknown";
+        if (mr.sha) {
+          const pipeRes = await gitlabApiFetch<
+            ReadonlyArray<{ readonly id: number; readonly status: string }>
+          >(
+            glBase,
+            params.gitlabToken,
+            `/projects/${enc}/pipelines?sha=${encodeURIComponent(mr.sha)}&per_page=3`,
+          );
+          const latest = pipeRes.ok && Array.isArray(pipeRes.data) ? pipeRes.data[0] : undefined;
+          if (latest) pipeText = `#${latest.id} (${latest.status})`;
+        }
+        const changesRes = await gitlabApiFetch<{
+          readonly changes?: ReadonlyArray<{ readonly new_path?: string }>;
+        }>(glBase, params.gitlabToken, `/projects/${enc}/merge_requests/${mrRef.iid}/changes`);
+        const files = (changesRes.ok ? (changesRes.data?.changes ?? []) : [])
+          .map((c) => c.new_path)
+          .filter((p): p is string => Boolean(p));
+        mrSummaries.push(
+          `  - ${mr.web_url ?? `${mrRef.projectPath}!${mr.iid}`} | state=${mr.state} | ${mr.source_branch ?? "?"} -> ${mr.target_branch ?? "?"} | HEAD=${(mr.sha ?? "").slice(0, 8)} | CI=${pipeText} | files(${files.length}): ${files.slice(0, 15).join(", ")}${files.length > 15 ? " ..." : ""}`,
+        );
+      }
+      if (mrSummaries.length > 0) {
+        lines.push(`- 关联 GitLab MR 实况：\n${mrSummaries.join("\n")}`);
+      }
+    }
+    return lines.join("\n");
+  } catch {
+    return null;
+  }
+};
+
+export const isTimedOutDeliveryAlreadyCompleted = (
+  ruleId: string,
+  startedAtIso: string,
+  latest: {
+    readonly stateName: string;
+    readonly stateType: string;
+    readonly labels: ReadonlyArray<string>;
+    readonly comments: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>;
+  },
+): boolean => {
+  if (latest.stateType === "completed" || latest.stateType === "canceled") {
+    return true;
+  }
+  if (latest.stateName === "Blocked") {
+    return true;
+  }
+  if (ruleId === "local-review") {
+    if (!latest.labels.includes("!review")) {
+      return true;
+    }
+    const newComments = latest.comments.filter((c) => c.createdAt >= startedAtIso);
+    return newComments.length > 0 && hasLatestReviewApproval(latest.comments);
+  }
+  if (ruleId === "delegate-plan") {
+    return !latest.labels.includes("!plan");
+  }
+  if (ruleId === "delegate-implement" || ruleId === "delegate-implement-art") {
+    return !latest.labels.includes("!implement");
+  }
+  if (ruleId === "delegate-triage") {
+    return !latest.labels.includes("!triage");
+  }
+  return false;
+};
+
 export const parentIntegrationBranchName = (parentIdentifier: string): string =>
   `integration/${parentIdentifier.trim().toLowerCase()}`;
 
