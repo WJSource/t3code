@@ -61,6 +61,8 @@ export interface ReceiverThreadAction {
   readonly prompt_file: string;
   readonly skills?: ReadonlyArray<string>;
   readonly skill_from_deliver_type?: boolean;
+  readonly precheck?: "git_permission_denied" | "parent_all_children_terminal";
+  readonly auto_archive_thread?: boolean;
   readonly tool_overrides?: ThreadToolOverrides;
   readonly timeout_s?: number;
   readonly on_success?: { readonly enqueue_rule?: string };

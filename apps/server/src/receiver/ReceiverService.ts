@@ -23,6 +23,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -31,6 +32,8 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import {
   commentOnLinearIssue,
   fetchLinearIssue,
+  hasBlockedGitPermissionIssues,
+  isParentReadyForAcceptance,
   listRecentActiveLinearIssues,
   updateLinearIssueLabels,
 } from "./linearClient.ts";
@@ -175,6 +178,7 @@ const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projects = yield* ProjectService.ProjectService;
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -429,6 +433,54 @@ const make = Effect.gen(function* () {
       return record;
     }
 
+    if (action.precheck) {
+      const secrets = loadSecretsFromDisk(storePaths);
+      const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+      if (linearAuth) {
+        let skipReason: string | null = null;
+        if (action.precheck === "git_permission_denied") {
+          const hasAny = yield* Effect.tryPromise({
+            try: () => hasBlockedGitPermissionIssues(linearAuth),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }).pipe(Effect.orElseSucceed(() => true));
+          if (!hasAny) {
+            skipReason = "precheck: no Blocked + !git-permission-denied issues";
+          }
+        } else if (action.precheck === "parent_all_children_terminal") {
+          if (!issueKey) {
+            skipReason = "precheck: missing issueKey";
+          } else {
+            const check = yield* Effect.tryPromise({
+              try: () => isParentReadyForAcceptance(linearAuth, issueKey),
+              catch: (cause) => new ReceiverOperationError({ cause }),
+            }).pipe(Effect.orElseSucceed(() => ({ ready: true, reason: "precheck_fallback" })));
+            if (!check.ready) {
+              skipReason = `precheck: ${check.reason}`;
+            }
+          }
+        }
+        if (skipReason !== null) {
+          const record: ReceiverRunRecord = {
+            runId,
+            ruleId: rule.id,
+            ruleName: rule.name,
+            source: event.source,
+            eventType: event.eventType,
+            ...(issueKey !== undefined ? { issueKey } : {}),
+            ...(issueUrl !== undefined ? { issueUrl } : {}),
+            provider: action.provider,
+            model: action.model,
+            status: "skipped",
+            summary: skipReason,
+            startedAt,
+            finishedAt: yield* nowIso,
+          };
+          appendRunRecord(storePaths, record);
+          return record;
+        }
+      }
+    }
+
     const reposConfig = loadReposConfigFromDisk(storePaths);
     const textBlob = `${event.issue?.title ?? ""}\n${event.issue?.description ?? ""}\n${event.gitlab?.projectPath ?? ""}`;
     const resolvedRepo = resolveRepoForText(textBlob, reposConfig);
@@ -596,6 +648,15 @@ const make = Effect.gen(function* () {
 
       if (succeeded) {
         clearRuleFailure(rule.id, issueKey);
+        if (action.auto_archive_thread) {
+          yield* orchestrator
+            .dispatch({
+              type: "thread.archive",
+              commandId: CommandId.make(`receiver:archive:${runId}`),
+              threadId: launched.threadId,
+            })
+            .pipe(Effect.ignore);
+        }
       }
       if (succeeded && action.on_success?.enqueue_rule) {
         const nextRule = loadRulesFromDisk(storePaths).find(

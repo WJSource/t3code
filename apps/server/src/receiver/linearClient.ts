@@ -448,3 +448,111 @@ export const listRecentActiveLinearIssues = async (
   );
   return data.issues.nodes.filter((n) => !n.archivedAt).map(toNormalizedIssue);
 };
+
+export const hasBlockedGitPermissionIssues = async (authHeader: string): Promise<boolean> => {
+  const data = await graphql<{
+    readonly issues: {
+      readonly nodes: ReadonlyArray<{
+        readonly id: string;
+        readonly archivedAt?: string | null;
+      }>;
+    };
+  }>(
+    authHeader,
+    `
+      query BlockedGitPermissionIssues {
+        issues(
+          first: 5
+          filter: {
+            state: { name: { eq: "Blocked" } }
+            labels: { some: { name: { eq: "!git-permission-denied" } } }
+          }
+        ) {
+          nodes {
+            id
+            archivedAt
+          }
+        }
+      }
+    `,
+    {},
+  );
+  return data.issues.nodes.some((n) => !n.archivedAt);
+};
+
+export const isParentReadyForAcceptance = async (
+  authHeader: string,
+  childRef: string,
+): Promise<{ readonly ready: boolean; readonly reason: string }> => {
+  const data = await graphql<{
+    readonly issue: {
+      readonly parent?: {
+        readonly id: string;
+        readonly identifier: string;
+        readonly archivedAt?: string | null;
+        readonly state?: { readonly type: string } | null;
+        readonly labels?: {
+          readonly nodes: ReadonlyArray<{ readonly name: string }>;
+        } | null;
+        readonly children?: {
+          readonly nodes: ReadonlyArray<{
+            readonly archivedAt?: string | null;
+            readonly state?: { readonly type: string } | null;
+          }>;
+        } | null;
+      } | null;
+    } | null;
+  }>(
+    authHeader,
+    `
+      query ParentAcceptancePrecheck($ref: String!) {
+        issue(id: $ref) {
+          parent {
+            id
+            identifier
+            archivedAt
+            state {
+              type
+            }
+            labels(first: 30) {
+              nodes {
+                name
+              }
+            }
+            children(first: 50) {
+              nodes {
+                archivedAt
+                state {
+                  type
+                }
+              }
+            }
+          }
+        }
+      }
+    `,
+    { ref: childRef },
+  );
+  const parent = data.issue?.parent;
+  if (!parent || parent.archivedAt) {
+    return { ready: false, reason: "no_active_parent" };
+  }
+  if (parent.state?.type === "completed" || parent.state?.type === "canceled") {
+    return { ready: false, reason: `parent_already_terminal:${parent.identifier}` };
+  }
+  const parentLabels = (parent.labels?.nodes ?? []).map((l) => l.name);
+  if (parentLabels.includes("!plan")) {
+    return { ready: false, reason: `parent_still_planning:${parent.identifier}` };
+  }
+  const activeChildren = (parent.children?.nodes ?? []).filter((c) => !c.archivedAt);
+  if (activeChildren.length === 0) {
+    return { ready: false, reason: `parent_no_children:${parent.identifier}` };
+  }
+  const allTerminal = activeChildren.every(
+    (c) => c.state?.type === "completed" || c.state?.type === "canceled",
+  );
+  if (!allTerminal) {
+    return { ready: false, reason: `parent_children_remaining:${parent.identifier}` };
+  }
+  return { ready: true, reason: `parent_ready:${parent.identifier}` };
+};
