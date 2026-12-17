@@ -196,6 +196,31 @@ if (!dryRun) {
   NodeFS.writeFileSync(gitlabReviewRulePath, YAML.stringify(gitlabReviewRule), "utf8");
 }
 
+const milestoneAdvanceRulePath = NodePath.join(rulesDir, "27-milestone-advance.yaml");
+const milestoneAdvanceRule = {
+  id: "milestone-advance",
+  name: "里程碑验收通过自动推进下一里程碑",
+  enabled: true,
+  description:
+    "监听顶层 !gameplay 里程碑父单带 !accepted 且转 Done，幂等创建下一里程碑（M1→M2、M2→M3）父单并直接放入 Todo（不继承 !milestone-auto）。",
+  trigger: {
+    source: "linear",
+    events: ["status_changed", "label_added"],
+    when: {
+      state: "Done",
+      has_labels: ["!gameplay", "!accepted"],
+    },
+  },
+  action: {
+    type: "script",
+    script: "linear_milestone_advance",
+  },
+};
+log(`write milestone advance rule -> ${NodePath.basename(milestoneAdvanceRulePath)}`);
+if (!dryRun) {
+  NodeFS.writeFileSync(milestoneAdvanceRulePath, YAML.stringify(milestoneAdvanceRule), "utf8");
+}
+
 const HANDOFF_SNIPPETS_BY_RULE = {
   "delegate-plan": `
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）

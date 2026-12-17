@@ -32,6 +32,7 @@ export type ReceiverScriptName =
   | "linear_set_in_progress"
   | "linear_downstream_todo"
   | "linear_parent_enter_review"
+  | "linear_milestone_advance"
   | "dingtalk_notify"
   | "asset_guard"
   | "review_auto_merge"
@@ -125,6 +126,8 @@ export interface NormalizedIssue {
   readonly addedLabel?: string;
   readonly parentId?: string;
   readonly parentIdentifier?: string;
+  readonly projectId?: string;
+  readonly projectName?: string;
 }
 
 export interface NormalizedEvent {

@@ -5,7 +5,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import {
   commentOnLinearIssue,
+  createLinearIssue,
   fetchLinearIssue,
+  findExistingMilestoneIssue,
   isParentReadyForAcceptance,
   moveUnblockedDownstreamToTodo,
   setLinearIssueState,
@@ -241,10 +243,365 @@ const gitlabApiFetch = async <T>(
   return { ok: res.ok, status: res.status, ...(data !== undefined ? { data } : {}) };
 };
 
+export const isMilestoneParentIssue = (issue: {
+  readonly labels: ReadonlyArray<string>;
+  readonly parentId?: string;
+  readonly parentIdentifier?: string;
+}): boolean => issue.labels.includes("!gameplay") && !issue.parentId && !issue.parentIdentifier;
+
+export const requiresManualAcceptance = (issue: {
+  readonly labels: ReadonlyArray<string>;
+  readonly parentId?: string;
+  readonly parentIdentifier?: string;
+}): boolean => {
+  if (issue.labels.includes("!accepted")) return false;
+  if (isMilestoneParentIssue(issue)) return true;
+  return !issue.labels.includes("!milestone-auto");
+};
+
+export type MilestoneTag = "M1" | "M2" | "M3";
+
+export const nextMilestoneTag = (current: MilestoneTag): MilestoneTag | null => {
+  if (current === "M1") return "M2";
+  if (current === "M2") return "M3";
+  return null;
+};
+
+export const detectMilestoneFromIssue = (issue: {
+  readonly title: string;
+  readonly description: string;
+}): { readonly milestone: MilestoneTag; readonly gitlabPath?: string } | null => {
+  const sourceMatch =
+    /来源[：:]\s*`?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+):(M[123])`?/iu.exec(issue.description) ??
+    /Milestone-Key[：:]\s*`?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+):(M[123])`?/iu.exec(
+      issue.description,
+    );
+  if (sourceMatch && sourceMatch[1] && sourceMatch[2]) {
+    return {
+      gitlabPath: sourceMatch[1],
+      milestone: sourceMatch[2].toUpperCase() as MilestoneTag,
+    };
+  }
+  const bootstrapMatch = /bootstrap-(m[123]):([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/iu.exec(
+    issue.description,
+  );
+  if (bootstrapMatch && bootstrapMatch[1] && bootstrapMatch[2]) {
+    return {
+      gitlabPath: bootstrapMatch[2],
+      milestone: bootstrapMatch[1].toUpperCase() as MilestoneTag,
+    };
+  }
+  const titleMatch = /\b(M[123])\b/u.exec(issue.title);
+  if (titleMatch && titleMatch[1]) {
+    return { milestone: titleMatch[1] as MilestoneTag };
+  }
+  return null;
+};
+
+export const extractCharterMilestoneSection = (
+  charterText: string,
+  milestone: MilestoneTag,
+): string | null => {
+  const lines = charterText.split(/\r?\n/u);
+  const headingRe = new RegExp(`^###\\s+[^\\n]*\\b${milestone}\\b`, "u");
+  const startIdx = lines.findIndex((line) => headingRe.test(line));
+  if (startIdx < 0) return null;
+  let endIdx = lines.length;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    if (/^##(?:#)?\s+/u.test(lines[i]!)) {
+      endIdx = i;
+      break;
+    }
+  }
+  const section = lines.slice(startIdx, endIdx).join("\n").trim();
+  return section.length > 0 ? section : null;
+};
+
+const MILESTONE_DEFAULT_TITLES: Readonly<Record<MilestoneTag, string>> = {
+  M1: "M1 核心玩法灰盒交付",
+  M2: "M2 玩法循环半成品交付",
+  M3: "M3 买量测试前完整商业版 RC 交付",
+};
+
+export const buildNextMilestoneIssueSpec = (params: {
+  readonly projectName: string;
+  readonly gitlabBase: string;
+  readonly gitlabPath: string;
+  readonly previousIdentifier: string;
+  readonly previousUrl: string;
+  readonly previousMilestone: MilestoneTag;
+  readonly nextMilestone: MilestoneTag;
+  readonly charterSection?: string | null;
+}): {
+  readonly title: string;
+  readonly description: string;
+  readonly marker: string;
+  readonly stateName: "Todo";
+  readonly labelNames: ReadonlyArray<string>;
+} => {
+  const marker = `${params.gitlabPath}:${params.nextMilestone}`;
+  const cleanBase = params.gitlabBase.replace(/\/+$/u, "");
+  const repoUrl = `${cleanBase}/${params.gitlabPath}`;
+  const charterUrl = `${repoUrl}/blob/master/spec/project-charter.md`;
+  const title = `[${params.projectName}] ${MILESTONE_DEFAULT_TITLES[params.nextMilestone]}`;
+  const sectionBlock = params.charterSection
+    ? params.charterSection.slice(0, 3500)
+    : `请参照立项冻结包 \`spec/project-charter.md\` 中 ${params.nextMilestone} 章节的范围与验收门禁执行。`;
+  const description = [
+    "### 目标仓库",
+    "",
+    `\`${params.gitlabPath}\`（${repoUrl}）`,
+    "",
+    "### 立项冻结包与前置",
+    "",
+    `- [spec/project-charter.md](${charterUrl})`,
+    `- 前置：${params.previousMilestone}（[${params.previousIdentifier}](${params.previousUrl})）已验收通过（\`!accepted\`）并收口，自动推进至 ${params.nextMilestone}。`,
+    "",
+    `### ${params.nextMilestone} 范围与验收门禁`,
+    "",
+    sectionBlock,
+    "",
+    "### 合入方式",
+    "",
+    `- 按立项约定，${params.nextMilestone} 不自动继承 \`!milestone-auto\`（如需开启子单自动合入，由制作人明确补充标签）。`,
+    "",
+    `来源：\`${marker}\``,
+  ].join("\n");
+  return {
+    title,
+    description,
+    marker,
+    stateName: "Todo",
+    labelNames: ["!gameplay", "!devin"],
+  };
+};
+
+export const runMilestoneAdvance = async (
+  event: NormalizedEvent,
+  secrets: ReceiverSecrets,
+  options?: {
+    readonly reposConfig?: ReceiverReposConfig;
+    readonly gitlabBase?: string;
+  },
+): Promise<ScriptActionResult> => {
+  const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+  const issueRef = event.issue?.id ?? event.issue?.identifier;
+  if (!linearAuth || !issueRef) {
+    return { ok: false, summary: "missing linear auth or issue ref" };
+  }
+  const info = await fetchLinearIssue(linearAuth, issueRef);
+  if (!info || info.archived) {
+    return { ok: true, summary: "skipped:issue_not_found_or_archived" };
+  }
+  const { issue } = info;
+  if (!isMilestoneParentIssue(issue)) {
+    return { ok: true, summary: "skipped:not_milestone_parent" };
+  }
+  if (issue.stateType !== "completed") {
+    return { ok: true, summary: `skipped:not_completed:${issue.stateName}` };
+  }
+  if (!issue.labels.includes("!accepted")) {
+    return { ok: true, summary: "skipped:missing_accepted_label" };
+  }
+  const detected = detectMilestoneFromIssue(issue);
+  if (!detected) {
+    return { ok: true, summary: "skipped:milestone_not_detected" };
+  }
+  const nextMilestone = nextMilestoneTag(detected.milestone);
+  if (!nextMilestone) {
+    return { ok: true, summary: `skipped:final_milestone:${detected.milestone}` };
+  }
+
+  const repo = options?.reposConfig
+    ? resolveRepoForText(`${issue.title}\n${issue.description}`, options.reposConfig)
+    : null;
+  const gitlabPath = detected.gitlabPath ?? repo?.gitlab_path;
+  if (!gitlabPath || !issue.teamId) {
+    return { ok: true, summary: "skipped:missing_repo_or_team" };
+  }
+
+  const marker = `${gitlabPath}:${nextMilestone}`;
+  const existing = await findExistingMilestoneIssue(linearAuth, {
+    teamId: issue.teamId,
+    ...(issue.projectId ? { projectId: issue.projectId } : {}),
+    marker,
+  });
+  if (existing) {
+    return { ok: true, summary: `skipped:already_exists:${existing.identifier}` };
+  }
+
+  const gitlabBase =
+    options?.reposConfig?.gitlab_base ?? options?.gitlabBase ?? "http://192.168.0.11";
+  let charterText: string | null = null;
+  if (repo?.local_path) {
+    const localCharter = NodePath.join(repo.local_path, "spec/project-charter.md");
+    if (NodeFS.existsSync(localCharter)) {
+      try {
+        charterText = NodeFS.readFileSync(localCharter, "utf8");
+      } catch {
+        charterText = null;
+      }
+    }
+  }
+  if (!charterText && secrets.gitlab_token) {
+    const encProj = encodeURIComponent(gitlabPath);
+    const encFile = encodeURIComponent("spec/project-charter.md");
+    const fileRes = await gitlabApiFetch<{ readonly content?: string }>(
+      gitlabBase,
+      secrets.gitlab_token,
+      `/projects/${encProj}/repository/files/${encFile}?ref=${encodeURIComponent(repo?.default_branch ?? "master")}`,
+    );
+    if (fileRes.ok && fileRes.data?.content) {
+      charterText = Buffer.from(fileRes.data.content, "base64").toString("utf8");
+    }
+  }
+
+  const bracketName = /^\[([^\]]+)\]/u.exec(issue.title)?.[1]?.trim();
+  const projectName = issue.projectName ?? bracketName ?? gitlabPath.split("/").pop() ?? gitlabPath;
+  const spec = buildNextMilestoneIssueSpec({
+    projectName,
+    gitlabBase,
+    gitlabPath,
+    previousIdentifier: issue.identifier,
+    previousUrl: issue.url,
+    previousMilestone: detected.milestone,
+    nextMilestone,
+    charterSection: charterText ? extractCharterMilestoneSection(charterText, nextMilestone) : null,
+  });
+
+  const created = await createLinearIssue(linearAuth, {
+    teamId: issue.teamId,
+    ...(issue.projectId ? { projectId: issue.projectId } : {}),
+    title: spec.title,
+    description: spec.description,
+    stateName: spec.stateName,
+    stateIds: info.stateIds,
+    labelNames: spec.labelNames,
+  });
+  if (!created) {
+    return { ok: false, summary: `milestone_create_failed:${nextMilestone}` };
+  }
+  await commentOnLinearIssue(
+    linearAuth,
+    issue.id,
+    `【里程碑自动推进】${detected.milestone} 已验收通过（\`!accepted\`），已自动创建下一里程碑父单 [${created.identifier}](${created.url})（\`Todo\`，\`!gameplay\` + \`!devin\`，未继承 \`!milestone-auto\`）。`,
+  );
+  return {
+    ok: true,
+    summary: `milestone_advanced:${detected.milestone}->${nextMilestone}:${created.identifier}`,
+  };
+};
+
+export interface MilestoneBuildSmokeResult {
+  readonly ran: boolean;
+  readonly ok: boolean;
+  readonly blocked: boolean;
+  readonly summary: string;
+  readonly commentBody?: string;
+}
+
+export const runMilestoneParentBuildAndSmoke = (params: {
+  readonly localRepoPath: string;
+  readonly milestone: MilestoneTag;
+  readonly parentIdentifier: string;
+  readonly buildTimeoutMs?: number;
+  readonly smokeTimeoutMs?: number;
+  readonly pythonBin?: string;
+}): MilestoneBuildSmokeResult => {
+  const buildScript = NodePath.join(params.localRepoPath, "ops/client/milestone-build.py");
+  if (!NodeFS.existsSync(buildScript)) {
+    return { ran: false, ok: true, blocked: false, summary: "no_build_script" };
+  }
+  const py =
+    params.pythonBin ??
+    (NodeFS.existsSync("/opt/homebrew/bin/python3") ? "/opt/homebrew/bin/python3" : "python3");
+  const buildProc = NodeChildProcess.spawnSync(
+    py,
+    [
+      buildScript,
+      "--milestone",
+      params.milestone,
+      "--skip-publish",
+      "--apply",
+      "--repo-root",
+      params.localRepoPath,
+    ],
+    {
+      cwd: params.localRepoPath,
+      encoding: "utf8",
+      timeout: params.buildTimeoutMs ?? 900_000,
+    },
+  );
+  const buildOut = `${buildProc.stdout ?? ""}\n${buildProc.stderr ?? ""}`.trim();
+  const apkMatches = [...buildOut.matchAll(/[^\s"'`]+\.apk\b/giu)].map((m) => m[0]);
+  const uniqueApks = [...new Set(apkMatches)].slice(0, 3);
+
+  if (buildProc.status !== 0) {
+    const tail = buildOut.slice(-800) || `rc=${buildProc.status ?? -1}`;
+    return {
+      ran: true,
+      ok: false,
+      blocked: true,
+      summary: `build_failed:rc=${buildProc.status ?? -1}`,
+      commentBody: [
+        `【里程碑出包失败】${params.parentIdentifier}（${params.milestone}）执行 \`ops/client/milestone-build.py\` 失败（rc=${buildProc.status ?? -1}），已转 \`Blocked\` 拦截人工验收。`,
+        "```",
+        tail,
+        "```",
+      ].join("\n"),
+    };
+  }
+
+  let smokeLine = "未检测到 `ops/client/smoke-check.py`，跳过自动冒烟。";
+  const smokeScript = NodePath.join(params.localRepoPath, "ops/client/smoke-check.py");
+  if (NodeFS.existsSync(smokeScript)) {
+    const smokeArgs = [
+      smokeScript,
+      "--platform",
+      "android",
+      "--milestone",
+      params.milestone,
+      "--apply",
+      "--repo-root",
+      params.localRepoPath,
+      ...(uniqueApks[0] ? ["--apk", uniqueApks[0]] : []),
+    ];
+    const smokeProc = NodeChildProcess.spawnSync(py, smokeArgs, {
+      cwd: params.localRepoPath,
+      encoding: "utf8",
+      timeout: params.smokeTimeoutMs ?? 300_000,
+    });
+    const smokeOut = `${smokeProc.stdout ?? ""}\n${smokeProc.stderr ?? ""}`.trim().slice(-500);
+    smokeLine =
+      smokeProc.status === 0
+        ? `Android 冒烟通过（rc=0）${smokeOut ? `：\`${smokeOut.split(/\r?\n/u).slice(-1)[0] ?? ""}\`` : ""}`
+        : `Android 冒烟未通过或无可用设备（rc=${smokeProc.status ?? -1}）：\`${(smokeOut.split(/\r?\n/u).slice(-1)[0] ?? "").slice(0, 200)}\``;
+  }
+
+  const commentLines = [
+    `【里程碑试玩出包与冒烟回执】${params.parentIdentifier}（${params.milestone}）`,
+    `- 构建脚本：\`milestone-build.py --milestone ${params.milestone} --skip-publish --apply\` 通过（rc=0）`,
+    `- APK 产物：${uniqueApks.length > 0 ? uniqueApks.map((p) => `\`${p}\``).join("、") : "构建成功（请在构建输出目录核对 APK 路径）"}`,
+    `- 冒烟校验：${smokeLine}`,
+    "- 下一步：待预审 Approve 后将发送钉钉提醒，请制作人试玩确认并添加 `!accepted` 收口。",
+  ];
+  return {
+    ran: true,
+    ok: true,
+    blocked: false,
+    summary: `build_ok${uniqueApks.length > 0 ? `:apk=${uniqueApks[0]}` : ""}`,
+    commentBody: commentLines.join("\n"),
+  };
+};
+
 export const runReviewAutoMerge = async (
   event: NormalizedEvent,
   secrets: ReceiverSecrets,
   gitlabBase = "http://192.168.0.11",
+  options?: {
+    readonly reposConfig?: ReceiverReposConfig;
+    readonly autoAdvanceMilestone?: boolean;
+  },
 ): Promise<ScriptActionResult> => {
   const linearAuth = event.linearAuth ?? secrets.linear_api_key;
   const issueRef = event.issue?.id ?? event.issue?.identifier ?? event.gitlab?.issueKey;
@@ -272,8 +629,13 @@ export const runReviewAutoMerge = async (
   if (!hasLatestReviewApproval(comments)) {
     return { ok: true, summary: "waiting:no_approve_comment" };
   }
-  if (!issue.labels.includes("!milestone-auto") && !issue.labels.includes("!accepted")) {
-    return { ok: true, summary: "waiting:manual_accepted" };
+  if (requiresManualAcceptance(issue)) {
+    return {
+      ok: true,
+      summary: isMilestoneParentIssue(issue)
+        ? "waiting:milestone_parent_manual_accepted"
+        : "waiting:manual_accepted",
+    };
   }
 
   const textBlob = [issue.description, ...comments.map((c) => c.body)].join("\n");
@@ -411,7 +773,25 @@ export const runReviewAutoMerge = async (
     stateName: "Done",
     removeLabels: ["!review", "!finished", "!running"],
   });
-  return { ok: true, summary: `merged_and_closed:${mergedLabels.join(",")}` };
+  let advanceSuffix = "";
+  if (
+    options?.autoAdvanceMilestone !== false &&
+    isMilestoneParentIssue(issue) &&
+    issue.labels.includes("!accepted")
+  ) {
+    try {
+      const adv = await runMilestoneAdvance(event, secrets, {
+        ...(options?.reposConfig ? { reposConfig: options.reposConfig } : {}),
+        gitlabBase,
+      });
+      if (adv.summary.startsWith("milestone_advanced:")) {
+        advanceSuffix = `|${adv.summary}`;
+      }
+    } catch {
+      // Non-fatal: dedicated milestone-advance rule can still retry.
+    }
+  }
+  return { ok: true, summary: `merged_and_closed:${mergedLabels.join(",")}${advanceSuffix}` };
 };
 
 export const buildReviewPrefetchContext = async (params: {
@@ -701,6 +1081,10 @@ export const executeScriptAction = async (
       }
 
       let mrSummary = "";
+      let buildBlocked = false;
+      let buildSummary = "";
+      const isTopMilestoneParent =
+        !check.parentParentId && (check.parentLabels?.includes("!gameplay") ?? false);
       if (options?.reposConfig && secrets.gitlab_token) {
         const parentText = `${check.parentTitle ?? ""}\n${check.parentDescription ?? ""}`;
         const repo = resolveRepoForText(parentText, options.reposConfig);
@@ -729,7 +1113,41 @@ export const executeScriptAction = async (
           } else if (mrRes.status === "existing" && mrRes.mrIid !== undefined) {
             mrSummary = `:mr_existing!${mrRes.mrIid}`;
           }
+
+          if (isTopMilestoneParent && repo.local_path) {
+            const detected = detectMilestoneFromIssue({
+              title: check.parentTitle ?? "",
+              description: check.parentDescription ?? "",
+            });
+            const buildRes = runMilestoneParentBuildAndSmoke({
+              localRepoPath: repo.local_path,
+              milestone: detected?.milestone ?? "M1",
+              parentIdentifier: check.parentIdentifier,
+            });
+            if (buildRes.ran && buildRes.commentBody) {
+              await commentOnLinearIssue(linearAuth, check.parentId, buildRes.commentBody);
+            }
+            if (buildRes.blocked) {
+              buildBlocked = true;
+              buildSummary = `:${buildRes.summary}`;
+            } else if (buildRes.ran) {
+              buildSummary = `:${buildRes.summary}`;
+            }
+          }
         }
+      }
+
+      if (buildBlocked) {
+        const ok = await updateLinearIssueStateAndLabels(linearAuth, check.parentId, {
+          stateName: "Blocked",
+          removeLabels: ["!plan", "!implement", "!review", "!triage", "!running", "!finished"],
+        });
+        return {
+          ok,
+          summary: ok
+            ? `parent_build_blocked:${check.parentIdentifier}${mrSummary}${buildSummary}`
+            : `parent_block_update_failed:${check.parentIdentifier}`,
+        };
       }
 
       const shouldMoveInProgress =
@@ -742,13 +1160,25 @@ export const executeScriptAction = async (
       return {
         ok,
         summary: ok
-          ? `parent_entered_review:${check.parentIdentifier}${mrSummary}`
+          ? `parent_entered_review:${check.parentIdentifier}${mrSummary}${buildSummary}`
           : `parent_update_failed:${check.parentIdentifier}`,
       };
     }
 
+    case "linear_milestone_advance":
+      return runMilestoneAdvance(
+        event,
+        secrets,
+        options?.reposConfig ? { reposConfig: options.reposConfig } : undefined,
+      );
+
     case "review_auto_merge":
-      return runReviewAutoMerge(event, secrets);
+      return runReviewAutoMerge(
+        event,
+        secrets,
+        options?.reposConfig?.gitlab_base ?? "http://192.168.0.11",
+        options?.reposConfig ? { reposConfig: options.reposConfig } : undefined,
+      );
 
     case "dingtalk_notify": {
       const webhookUrl = secrets.dingtalk_webhook_url;
@@ -758,44 +1188,50 @@ export const executeScriptAction = async (
       const issue = event.issue;
       if (!issue) return { ok: false, summary: "missing issue payload" };
 
+      let effectiveIssue = issue;
+      let full: Awaited<ReturnType<typeof fetchLinearIssue>> = null;
+      if (linearAuth) {
+        try {
+          full = await fetchLinearIssue(linearAuth, issue.id);
+          if (full && !full.archived) {
+            effectiveIssue = full.issue;
+          }
+        } catch {
+          full = null;
+        }
+      }
+
       const isManualAcceptance =
-        issue.labels.includes("!review") &&
-        !issue.labels.includes("!accepted") &&
-        !issue.labels.includes("!milestone-auto");
-      const dedupeKey = `${issue.identifier}:${issue.stateName}:${isManualAcceptance ? "accept" : "blocked"}`;
+        effectiveIssue.labels.includes("!review") && requiresManualAcceptance(effectiveIssue);
+      const dedupeKey = `${effectiveIssue.identifier}:${effectiveIssue.stateName}:${isManualAcceptance ? "accept" : "blocked"}`;
       const seen = readDingTalkDedupe(options?.dedupeFile);
       if (dedupeKey in seen) {
         return { ok: true, summary: "deduped_persistent" };
       }
 
-      if (linearAuth) {
-        try {
-          const full = await fetchLinearIssue(linearAuth, issue.id);
-          if (!isManualAcceptance && full && full.issue.stateName !== "Blocked") {
-            return { ok: true, summary: `skipped:state_now_${full.issue.stateName}` };
-          }
-          if (isManualAcceptance && full && !hasLatestReviewApproval(full.comments)) {
-            return { ok: true, summary: "skipped:review_not_approved_yet" };
-          }
-          const alreadyNotified = full?.comments.some((c) => c.body.includes("已发过钉钉提醒"));
-          if (alreadyNotified) {
-            recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
-            return { ok: true, summary: "deduped_already_notified" };
-          }
-        } catch {
-          // Proceed with notification if comment lookup fails.
+      if (full) {
+        if (!isManualAcceptance && full.issue.stateName !== "Blocked") {
+          return { ok: true, summary: `skipped:state_now_${full.issue.stateName}` };
+        }
+        if (isManualAcceptance && !hasLatestReviewApproval(full.comments)) {
+          return { ok: true, summary: "skipped:review_not_approved_yet" };
+        }
+        const alreadyNotified = full.comments.some((c) => c.body.includes("已发过钉钉提醒"));
+        if (alreadyNotified) {
+          recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
+          return { ok: true, summary: "deduped_already_notified" };
         }
       }
 
       const title = isManualAcceptance
-        ? `需要你验收：${issue.identifier}`
-        : `需要你处理：${issue.identifier}`;
+        ? `需要你验收：${effectiveIssue.identifier}`
+        : `需要你处理：${effectiveIssue.identifier}`;
       const bodyLines = [
-        `**${issue.identifier}** ${issue.title}`,
-        `状态：\`${issue.stateName}\` ｜ 标签：${issue.labels.join(", ") || "无"}`,
+        `**${effectiveIssue.identifier}** ${effectiveIssue.title}`,
+        `状态：\`${effectiveIssue.stateName}\` ｜ 标签：${effectiveIssue.labels.join(", ") || "无"}`,
         isManualAcceptance
-          ? `请前往 Linear 复核并添加 \`!accepted\`：${issue.url}`
-          : `工单处于阻塞/异常，请查看处理：${issue.url}`,
+          ? `请前往 Linear 复核并添加 \`!accepted\`：${effectiveIssue.url}`
+          : `工单处于阻塞/异常，请查看处理：${effectiveIssue.url}`,
       ];
       const sent = await sendDingTalkMarkdown(webhookUrl, title, bodyLines.join("\n\n"));
       if (sent) {

@@ -25,10 +25,17 @@ import {
   updateRuleOnDisk,
 } from "./ruleStore.ts";
 import {
+  buildNextMilestoneIssueSpec,
+  detectMilestoneFromIssue,
+  extractCharterMilestoneSection,
   extractGitLabMrRefs,
   hasLatestReviewApproval,
+  isMilestoneParentIssue,
   isTimedOutDeliveryAlreadyCompleted,
+  nextMilestoneTag,
   parentIntegrationBranchName,
+  requiresManualAcceptance,
+  runMilestoneParentBuildAndSmoke,
 } from "./scriptActions.ts";
 import { isDisallowedProvider, type ReceiverReposConfig, type ReceiverRule } from "./types.ts";
 
@@ -441,5 +448,113 @@ action:
         comments: [],
       }),
     ).toBe(true);
+  });
+
+  it("enforces manual acceptance on top-level !gameplay milestone parents even with !milestone-auto (P0)", () => {
+    const milestoneParent = {
+      labels: ["!gameplay", "!milestone-auto", "!devin", "!review"],
+    };
+    const milestoneParentAccepted = {
+      labels: ["!gameplay", "!milestone-auto", "!devin", "!review", "!accepted"],
+    };
+    const milestoneChild = {
+      labels: ["!game-feature", "!milestone-auto", "!devin", "!review"],
+      parentId: "parent-lab-486",
+      parentIdentifier: "LAB-486",
+    };
+    const normalChild = {
+      labels: ["!game-feature", "!devin", "!review"],
+      parentId: "parent-lab-486",
+    };
+
+    expect(isMilestoneParentIssue(milestoneParent)).toBe(true);
+    expect(isMilestoneParentIssue(milestoneChild)).toBe(false);
+    expect(requiresManualAcceptance(milestoneParent)).toBe(true);
+    expect(requiresManualAcceptance(milestoneParentAccepted)).toBe(false);
+    expect(requiresManualAcceptance(milestoneChild)).toBe(false);
+    expect(requiresManualAcceptance(normalChild)).toBe(true);
+  });
+
+  it("detects milestone metadata, extracts charter section, and builds next Todo issue spec without !milestone-auto (P1)", () => {
+    const detected = detectMilestoneFromIssue({
+      title: "[三波守线] M1 核心玩法灰盒交付",
+      description: "来源：`autoai/three-wave-td:M1`",
+    });
+    expect(detected).toEqual({ gitlabPath: "autoai/three-wave-td", milestone: "M1" });
+    expect(nextMilestoneTag("M1")).toBe("M2");
+    expect(nextMilestoneTag("M2")).toBe("M3");
+    expect(nextMilestoneTag("M3")).toBe(null);
+
+    const charter = [
+      "## 3. 里程碑与验收门禁",
+      "### 3.2 M1 · 一张灰盒地图",
+      "M1 content",
+      "### 3.3 M2 · 玩法循环半成品",
+      "两章各三关，补齐选关、结算与配表。",
+      "### 3.4 M3 · 买量测试前完整商业版 RC",
+      "M3 content",
+    ].join("\n");
+    const m2Section = extractCharterMilestoneSection(charter, "M2");
+    expect(m2Section).toContain("两章各三关");
+    expect(m2Section).not.toContain("M3 content");
+
+    const spec = buildNextMilestoneIssueSpec({
+      projectName: "三波守线",
+      gitlabBase: "http://192.168.0.11",
+      gitlabPath: "autoai/three-wave-td",
+      previousIdentifier: "LAB-486",
+      previousUrl: "https://linear.app/wenjingai/issue/LAB-486",
+      previousMilestone: "M1",
+      nextMilestone: "M2",
+      charterSection: m2Section,
+    });
+    expect(spec.title).toBe("[三波守线] M2 玩法循环半成品交付");
+    expect(spec.stateName).toBe("Todo");
+    expect(spec.labelNames).toEqual(["!gameplay", "!devin"]);
+    expect(spec.labelNames).not.toContain("!milestone-auto");
+    expect(spec.description).toContain("来源：`autoai/three-wave-td:M2`");
+    expect(spec.description).toContain("两章各三关");
+  });
+
+  it("runs milestone build and smoke scripts and reports APK receipt or blocks on build failure (P2)", () => {
+    const repoDir = makeTempBase();
+    const clientOpsDir = NodePath.join(repoDir, "ops", "client");
+    NodeFS.mkdirSync(clientOpsDir, { recursive: true });
+    const buildScript = NodePath.join(clientOpsDir, "milestone-build.py");
+    const smokeScript = NodePath.join(clientOpsDir, "smoke-check.py");
+
+    NodeFS.writeFileSync(
+      buildScript,
+      "import sys\nprint('APK ready at /tmp/three-wave-td-m1.apk')\n",
+      "utf8",
+    );
+    NodeFS.writeFileSync(smokeScript, "import sys\nprint('SMOKE_OK')\n", "utf8");
+
+    const okRes = runMilestoneParentBuildAndSmoke({
+      localRepoPath: repoDir,
+      milestone: "M1",
+      parentIdentifier: "LAB-486",
+    });
+    expect(okRes.ran).toBe(true);
+    expect(okRes.ok).toBe(true);
+    expect(okRes.blocked).toBe(false);
+    expect(okRes.commentBody).toContain("/tmp/three-wave-td-m1.apk");
+    expect(okRes.commentBody).toContain("Android 冒烟通过");
+
+    NodeFS.writeFileSync(
+      buildScript,
+      "import sys\nprint('BUILD_BOOM', file=sys.stderr)\nsys.exit(2)\n",
+      "utf8",
+    );
+    const failRes = runMilestoneParentBuildAndSmoke({
+      localRepoPath: repoDir,
+      milestone: "M1",
+      parentIdentifier: "LAB-486",
+    });
+    expect(failRes.ran).toBe(true);
+    expect(failRes.ok).toBe(false);
+    expect(failRes.blocked).toBe(true);
+    expect(failRes.commentBody).toContain("里程碑出包失败");
+    expect(failRes.commentBody).toContain("BUILD_BOOM");
   });
 });

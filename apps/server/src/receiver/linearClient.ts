@@ -58,6 +58,7 @@ interface RawIssueNode {
     readonly nodes: ReadonlyArray<{ readonly id: string; readonly name: string }>;
   } | null;
   readonly parent?: { readonly id: string; readonly identifier?: string | null } | null;
+  readonly project?: { readonly id: string; readonly name?: string | null } | null;
   readonly children?: {
     readonly nodes: ReadonlyArray<{
       readonly identifier: string;
@@ -84,6 +85,8 @@ const toNormalizedIssue = (raw: RawIssueNode): NormalizedIssue => ({
   labels: (raw.labels?.nodes ?? []).map((l) => l.name),
   ...(raw.parent?.id !== undefined ? { parentId: raw.parent.id } : {}),
   ...(raw.parent?.identifier ? { parentIdentifier: raw.parent.identifier } : {}),
+  ...(raw.project?.id !== undefined ? { projectId: raw.project.id } : {}),
+  ...(raw.project?.name ? { projectName: raw.project.name } : {}),
 });
 
 export interface LinearIssueWithComments {
@@ -140,6 +143,10 @@ export const fetchLinearIssue = async (
           parent {
             id
             identifier
+          }
+          project {
+            id
+            name
           }
           children(first: 30) {
             nodes {
@@ -583,6 +590,7 @@ export const isParentReadyForAcceptance = async (
   readonly parentUrl?: string;
   readonly parentStateName?: string;
   readonly parentLabels?: ReadonlyArray<string>;
+  readonly parentParentId?: string;
 }> => {
   const data = await graphql<{
     readonly issue: {
@@ -593,6 +601,7 @@ export const isParentReadyForAcceptance = async (
         readonly description?: string | null;
         readonly url?: string | null;
         readonly archivedAt?: string | null;
+        readonly parent?: { readonly id: string } | null;
         readonly state?: { readonly name: string; readonly type: string } | null;
         readonly labels?: {
           readonly nodes: ReadonlyArray<{ readonly name: string }>;
@@ -617,6 +626,9 @@ export const isParentReadyForAcceptance = async (
             description
             url
             archivedAt
+            parent {
+              id
+            }
             state {
               name
               type
@@ -670,6 +682,107 @@ export const isParentReadyForAcceptance = async (
     ...(parent.description ? { parentDescription: parent.description } : {}),
     ...(parent.url ? { parentUrl: parent.url } : {}),
     ...(parent.state?.name ? { parentStateName: parent.state.name } : {}),
+    ...(parent.parent?.id ? { parentParentId: parent.parent.id } : {}),
     parentLabels,
   };
+};
+
+export const findExistingMilestoneIssue = async (
+  authHeader: string,
+  params: {
+    readonly teamId: string;
+    readonly projectId?: string;
+    readonly marker: string;
+  },
+): Promise<{ readonly id: string; readonly identifier: string; readonly url: string } | null> => {
+  const filter: Record<string, unknown> = {
+    team: { id: { eq: params.teamId } },
+    description: { containsIgnoreCase: params.marker },
+  };
+  if (params.projectId) {
+    filter.project = { id: { eq: params.projectId } };
+  }
+  const data = await graphql<{
+    readonly issues: {
+      readonly nodes: ReadonlyArray<{
+        readonly id: string;
+        readonly identifier: string;
+        readonly url: string;
+        readonly archivedAt?: string | null;
+      }>;
+    };
+  }>(
+    authHeader,
+    `
+      query FindExistingMilestoneIssue($filter: IssueFilter) {
+        issues(first: 10, filter: $filter) {
+          nodes {
+            id
+            identifier
+            url
+            archivedAt
+          }
+        }
+      }
+    `,
+    { filter },
+  );
+  const active = data.issues.nodes.find((n) => !n.archivedAt);
+  if (!active) return null;
+  return { id: active.id, identifier: active.identifier, url: active.url };
+};
+
+export const createLinearIssue = async (
+  authHeader: string,
+  params: {
+    readonly teamId: string;
+    readonly projectId?: string;
+    readonly title: string;
+    readonly description: string;
+    readonly stateName: string;
+    readonly stateIds: Readonly<Record<string, string>>;
+    readonly labelNames: ReadonlyArray<string>;
+  },
+): Promise<{ readonly id: string; readonly identifier: string; readonly url: string } | null> => {
+  const labelIds: Array<string> = [];
+  for (const name of params.labelNames) {
+    const id = await findWorkspaceLabelId(authHeader, name);
+    if (id) labelIds.push(id);
+  }
+  const stateId = params.stateIds[params.stateName];
+  const input: Record<string, unknown> = {
+    teamId: params.teamId,
+    title: params.title,
+    description: params.description,
+    ...(params.projectId ? { projectId: params.projectId } : {}),
+    ...(stateId ? { stateId } : {}),
+    ...(labelIds.length > 0 ? { labelIds } : {}),
+  };
+  const data = await graphql<{
+    readonly issueCreate: {
+      readonly success: boolean;
+      readonly issue?: {
+        readonly id: string;
+        readonly identifier: string;
+        readonly url: string;
+      } | null;
+    };
+  }>(
+    authHeader,
+    `
+      mutation CreateLinearIssue($input: IssueCreateInput!) {
+        issueCreate(input: $input) {
+          success
+          issue {
+            id
+            identifier
+            url
+          }
+        }
+      }
+    `,
+    { input },
+  );
+  if (!data.issueCreate.success || !data.issueCreate.issue) return null;
+  return data.issueCreate.issue;
 };
