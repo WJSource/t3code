@@ -913,14 +913,34 @@ export const buildReviewPrefetchContext = async (params: {
           if (latest) pipeText = `#${latest.id} (${latest.status})`;
         }
         const changesRes = await gitlabApiFetch<{
-          readonly changes?: ReadonlyArray<{ readonly new_path?: string }>;
+          readonly changes?: ReadonlyArray<{ readonly new_path?: string; readonly diff?: string }>;
         }>(glBase, params.gitlabToken, `/projects/${enc}/merge_requests/${mrRef.iid}/changes`);
-        const files = (changesRes.ok ? (changesRes.data?.changes ?? []) : [])
-          .map((c) => c.new_path)
-          .filter((p): p is string => Boolean(p));
+        const rawChanges = changesRes.ok ? (changesRes.data?.changes ?? []) : [];
+        const files = rawChanges.map((c) => c.new_path).filter((p): p is string => Boolean(p));
         mrSummaries.push(
           `  - ${mr.web_url ?? `${mrRef.projectPath}!${mr.iid}`} | state=${mr.state} | ${mr.source_branch ?? "?"} -> ${mr.target_branch ?? "?"} | HEAD=${(mr.sha ?? "").slice(0, 8)} | CI=${pipeText} | files(${files.length}): ${files.slice(0, 15).join(", ")}${files.length > 15 ? " ..." : ""}`,
         );
+        if (mrRef === mrRefs[mrRefs.length - 1] && rawChanges.length > 0) {
+          const MAX_DIFF_CHARS = 28_000;
+          const diffChunks: Array<string> = [];
+          let totalChars = 0;
+          for (const ch of rawChanges) {
+            if (!ch.new_path || !ch.diff) continue;
+            if (/\.(png|jpg|jpeg|webp|wav|ogg|mp3|fbx|psd|ttf|otf)$/iu.test(ch.new_path)) continue;
+            const entry = `--- ${ch.new_path} ---\n${ch.diff.slice(0, 6000)}`;
+            if (totalChars + entry.length > MAX_DIFF_CHARS) {
+              diffChunks.push("... (diff 已达 28KB 截断上限，仅在必要时按需查看剩余文件)");
+              break;
+            }
+            diffChunks.push(entry);
+            totalChars += entry.length;
+          }
+          if (diffChunks.length > 0) {
+            lines.push(
+              `- 最新 MR !${mr.iid} 预取 Diff（请直接基于此 diff 评审，严禁重复调用 skill 工具或反复探索无关文件）：\n\`\`\`diff\n${diffChunks.join("\n")}\n\`\`\``,
+            );
+          }
+        }
       }
       if (mrSummaries.length > 0) {
         lines.push(`- 关联 GitLab MR 实况：\n${mrSummaries.join("\n")}`);

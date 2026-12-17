@@ -361,6 +361,7 @@ const HANDOFF_SNIPPETS_BY_RULE = {
   "local-review": `
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态。
+- **高效评审原则（防超时）**：本 Prompt 已直接注入所需 Skill 正文及 MR 完整 Diff / CI 实况，**严禁重复调用 \`skill\` 工具**，也无需重复探索无关目录；请直接对照验收条件核验 diff 与 CI，在 2–4 步内给出明确结论并结束 Turn。
 - **严禁**在本评审会话内自行调用 GitLab API 去 WIP、合并 MR、贴 \`!git-permission-denied\` 或把工单设为 \`Done\`（覆盖上文任何要求评审会话自行合单的旧指引）；合并与关单统一由 T3 Code 的 0 模型 \`route-review\` 使用本机 Maintainer Token 执行。
 - 若本单是父单（\`!game-system\` / \`!gameplay\`）：按对应父单 Skill 做整体验收核对，优先核验父单集成分支总 MR（\`integration/<parent-id> → master\`）、全部子单终态及验收场景/技术契约齐备。
 - 完成评审/验收后在 Linear 写明清晰结论（含 \`评审结论：Approve\` 或 \`评审结论：Request Changes\`），并立即结束 Turn：

@@ -17,6 +17,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
@@ -91,7 +92,7 @@ import {
 const IDEM_TTL_MS = 10 * 60 * 1000;
 const FALLBACK_TTL_MS = 15 * 60 * 1000;
 const RECONCILE_INTERVAL = Duration.minutes(2);
-const DEFAULT_MAX_CONCURRENCY = 4;
+const DEFAULT_MAX_CONCURRENCY = 2;
 
 const resolveMaxConcurrency = (): number => {
   const raw = Number(process.env.T3_RECEIVER_MAX_CONCURRENCY ?? "");
@@ -235,6 +236,7 @@ const make = Effect.gen(function* () {
   const cloudFallbackUntil = new Map<string, number>();
   const failureBackoff = new Map<string, { readonly count: number; readonly until: number }>();
   const inFlightIssueRules = new Set<string>();
+  const inFlightIssues = new Set<string>();
   const scheduleLastRun = new Map<string, number>();
   let runningCount = 0;
 
@@ -838,6 +840,7 @@ const make = Effect.gen(function* () {
     const inFlightKey = issueKey ? `${rule.id}:${issueKey}` : null;
     if (inFlightKey && issueKey) {
       inFlightIssueRules.add(inFlightKey);
+      inFlightIssues.add(issueKey);
       const leaseNow = yield* Clock.currentTimeMillis;
       const leaseTtlMs = ((action.timeout_s ?? 600) + 120) * 1000;
       acquireLease(
@@ -927,15 +930,64 @@ const make = Effect.gen(function* () {
       if (!run) return;
 
       const timeoutMs = (action.timeout_s ?? 600) * 1000;
-      const waited = yield* threads.waitForThread({
-        projectId,
-        threadId: launched.threadId,
-        runId: run.id,
-        timeoutMs,
-      });
+      let earlyHandedOff = false;
+      const shouldWatchHandoff =
+        Boolean(event.issue) &&
+        (rule.id === "delegate-plan" ||
+          rule.id === "delegate-implement" ||
+          rule.id === "delegate-implement-art" ||
+          rule.id === "delegate-triage" ||
+          rule.id === "local-review");
+      const handoffWatcher = shouldWatchHandoff
+        ? yield* Effect.gen(function* () {
+            const secrets = loadSecretsFromDisk(storePaths);
+            const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+            if (!linearAuth || !event.issue) return;
+            // Initial grace period so the agent starts working before we check handoff
+            yield* Effect.sleep(Duration.seconds(30));
+            while (!earlyHandedOff) {
+              const latest = yield* Effect.tryPromise({
+                try: () => fetchLinearIssue(linearAuth, event.issue!.id),
+                catch: (cause) => new ReceiverOperationError({ cause }),
+              }).pipe(Effect.orElseSucceed(() => null));
+              if (
+                latest &&
+                isTimedOutDeliveryAlreadyCompleted(rule.id, startedAt, {
+                  stateName: latest.issue.stateName,
+                  stateType: latest.issue.stateType,
+                  labels: latest.issue.labels,
+                  comments: latest.comments,
+                })
+              ) {
+                earlyHandedOff = true;
+                yield* orchestrator
+                  .dispatch({
+                    type: "thread.stop",
+                    commandId: CommandId.make(`receiver:handoff-stop:${runId}`),
+                    threadId: launched.threadId,
+                    reason: "handoff_completed",
+                  })
+                  .pipe(Effect.ignore);
+                return;
+              }
+              yield* Effect.sleep(Duration.seconds(20));
+            }
+          }).pipe(Effect.ignore, Effect.forkIn(scope))
+        : null;
 
-      let succeeded = !waited.timedOut && waited.run !== null && waited.run.status === "completed";
-      let recoveredAfterTimeout = false;
+      const waited = yield* threads
+        .waitForThread({
+          projectId,
+          threadId: launched.threadId,
+          runId: run.id,
+          timeoutMs,
+        })
+        .pipe(Effect.ensuring(handoffWatcher ? Fiber.interrupt(handoffWatcher) : Effect.void));
+
+      let succeeded =
+        earlyHandedOff ||
+        (!waited.timedOut && waited.run !== null && waited.run.status === "completed");
+      let recoveredAfterTimeout = earlyHandedOff;
 
       if (waited.timedOut) {
         yield* orchestrator
@@ -1044,6 +1096,7 @@ const make = Effect.gen(function* () {
                 inFlightIssueRules.delete(inFlightKey);
               }
               if (issueKey) {
+                inFlightIssues.delete(issueKey);
                 releaseLease(storePaths, rule.id, issueKey, runId, endNow);
               }
               runningCount = Math.max(0, runningCount - 1);
@@ -1083,7 +1136,8 @@ const make = Effect.gen(function* () {
         if (
           issueKey &&
           rule.action.type !== "script" &&
-          (inFlightIssueRules.has(`${rule.id}:${issueKey}`) ||
+          (inFlightIssues.has(issueKey) ||
+            inFlightIssueRules.has(`${rule.id}:${issueKey}`) ||
             hasActiveLease(storePaths, rule.id, issueKey, now))
         ) {
           continue;
@@ -1137,7 +1191,8 @@ const make = Effect.gen(function* () {
         if (isInFailureBackoff(rule.id, issue.identifier, now)) continue;
         if (
           rule.action.type !== "script" &&
-          (inFlightIssueRules.has(`${rule.id}:${issue.identifier}`) ||
+          (inFlightIssues.has(issue.identifier) ||
+            inFlightIssueRules.has(`${rule.id}:${issue.identifier}`) ||
             hasActiveLease(storePaths, rule.id, issue.identifier, now))
         ) {
           continue;
