@@ -8,6 +8,7 @@ import {
   createLinearIssue,
   fetchLinearIssue,
   findExistingMilestoneIssue,
+  findProjectMilestoneId,
   isParentReadyForAcceptance,
   moveUnblockedDownstreamToTodo,
   setLinearIssueState,
@@ -516,9 +517,14 @@ export const runMilestoneAdvance = async (
     charterSection: charterText ? extractCharterMilestoneSection(charterText, nextMilestone) : null,
   });
 
+  const projectMilestoneId = issue.projectId
+    ? await findProjectMilestoneId(linearAuth, issue.projectId, nextMilestone).catch(() => null)
+    : null;
+
   const created = await createLinearIssue(linearAuth, {
     teamId: issue.teamId,
     ...(issue.projectId ? { projectId: issue.projectId } : {}),
+    ...(projectMilestoneId ? { projectMilestoneId } : {}),
     title: spec.title,
     description: spec.description,
     stateName: spec.stateName,

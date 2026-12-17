@@ -732,11 +732,45 @@ export const findExistingMilestoneIssue = async (
   return { id: active.id, identifier: active.identifier, url: active.url };
 };
 
+export const findProjectMilestoneId = async (
+  authHeader: string,
+  projectId: string,
+  milestoneTag: "M1" | "M2" | "M3",
+): Promise<string | null> => {
+  const data = await graphql<{
+    readonly project?: {
+      readonly projectMilestones?: {
+        readonly nodes: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+      } | null;
+    } | null;
+  }>(
+    authHeader,
+    `
+      query FindProjectMilestones($projectId: String!) {
+        project(id: $projectId) {
+          projectMilestones(first: 50) {
+            nodes {
+              id
+              name
+            }
+          }
+        }
+      }
+    `,
+    { projectId },
+  );
+  const nodes = data.project?.projectMilestones?.nodes ?? [];
+  const prefixRe = new RegExp(`^${milestoneTag}(?:\\b|[\\s·:：-])`, "iu");
+  const matched = nodes.find((n) => prefixRe.test(n.name.trim()));
+  return matched?.id ?? null;
+};
+
 export const createLinearIssue = async (
   authHeader: string,
   params: {
     readonly teamId: string;
     readonly projectId?: string;
+    readonly projectMilestoneId?: string;
     readonly title: string;
     readonly description: string;
     readonly stateName: string;
@@ -755,6 +789,7 @@ export const createLinearIssue = async (
     title: params.title,
     description: params.description,
     ...(params.projectId ? { projectId: params.projectId } : {}),
+    ...(params.projectMilestoneId ? { projectMilestoneId: params.projectMilestoneId } : {}),
     ...(stateId ? { stateId } : {}),
     ...(labelIds.length > 0 ? { labelIds } : {}),
   };
