@@ -40,6 +40,7 @@ import {
   listRecentActiveLinearIssues,
   setLinearIssueState,
   updateLinearIssueLabels,
+  updateLinearIssueStateAndLabels,
 } from "./linearClient.ts";
 import {
   matchRule,
@@ -66,8 +67,10 @@ import {
   updateRuleOnDisk,
 } from "./ruleStore.ts";
 import {
+  buildPlanPrefetchContext,
   buildReviewPrefetchContext,
   buildT3ThreadUrl,
+  countRecentRuleTimeouts,
   ensureGitLabIntegrationBranch,
   executeScriptAction,
   forwardToRemoteTarget,
@@ -382,6 +385,25 @@ const make = Effect.gen(function* () {
         catch: (cause) => new ReceiverOperationError({ cause }),
       }).pipe(Effect.ignore);
     }
+    if (/Timed out after \d+s/u.test(reason) && failCount >= 2 && event.issue) {
+      yield* Effect.tryPromise({
+        try: () =>
+          updateLinearIssueStateAndLabels(linearAuth, event.issue!.id, {
+            stateName: "Blocked",
+            removeLabels: ["!running"],
+          }),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+      yield* Effect.tryPromise({
+        try: () =>
+          commentOnLinearIssue(
+            linearAuth,
+            issueKey,
+            `【自动熔断】规则 \`${rule.id}\` 已连续超时 ${failCount} 次，为避免反复空跑已自动转为 \`Blocked\`，请拆分范围或人工拍板后再恢复。`,
+          ),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+    }
     if (onFailure.notify_dingtalk) {
       const notifyNow = yield* nowIso;
       yield* Effect.tryPromise({
@@ -457,6 +479,51 @@ const make = Effect.gen(function* () {
       const secrets = loadSecretsFromDisk(storePaths);
       const remoteAction = rule.action;
       const targetBase = remoteAction.url.replace(/\/+$/u, "");
+      const linearAuthForCircuit = event.linearAuth ?? secrets.linear_api_key;
+      if (linearAuthForCircuit && event.issue) {
+        const latestInfo = yield* Effect.tryPromise({
+          try: () => fetchLinearIssue(linearAuthForCircuit, event.issue!.id),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(Effect.orElseSucceed(() => null));
+        const nowMs = yield* Clock.currentTimeMillis;
+        const recentTimeouts = latestInfo
+          ? countRecentRuleTimeouts(latestInfo.comments, [rule.id, remoteAction.rule_id], nowMs)
+          : 0;
+        if (recentTimeouts >= 2) {
+          yield* Effect.tryPromise({
+            try: () =>
+              updateLinearIssueStateAndLabels(linearAuthForCircuit, event.issue!.id, {
+                stateName: "Blocked",
+                removeLabels: ["!running"],
+              }),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }).pipe(Effect.ignore);
+          yield* Effect.tryPromise({
+            try: () =>
+              commentOnLinearIssue(
+                linearAuthForCircuit,
+                event.issue!.identifier,
+                `【自动熔断】远端规则 \`${remoteAction.rule_id}\` 近 6 小时内已连续超时 ${recentTimeouts} 次，已拦截再次转发并自动转为 \`Blocked\`，请拆分范围后重试。`,
+              ),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }).pipe(Effect.ignore);
+          const blockedRecord: ReceiverRunRecord = {
+            runId,
+            ruleId: rule.id,
+            ruleName: rule.name,
+            source: event.source,
+            eventType: event.eventType,
+            ...(issueKey !== undefined ? { issueKey } : {}),
+            ...(issueUrl !== undefined ? { issueUrl } : {}),
+            status: "skipped",
+            summary: `circuit_breaker_blocked:timeouts=${recentTimeouts}`,
+            startedAt,
+            finishedAt: yield* nowIso,
+          };
+          appendRunRecord(storePaths, blockedRecord);
+          return blockedRecord;
+        }
+      }
       const forwardRes = yield* Effect.tryPromise({
         try: () =>
           forwardToRemoteTarget({
@@ -718,19 +785,27 @@ const make = Effect.gen(function* () {
         : []),
       "请严格按以上指令执行并输出简短结果摘要。",
     ];
-    let reviewPrefetchBlock: string | null = null;
-    if (rule.id === "local-review" && event.issue) {
+    let prefetchBlock: string | null = null;
+    if ((rule.id === "local-review" || rule.id === "delegate-plan") && event.issue) {
       const secrets = loadSecretsFromDisk(storePaths);
       const linearAuth = event.linearAuth ?? secrets.linear_api_key;
       if (linearAuth) {
-        reviewPrefetchBlock = yield* Effect.tryPromise({
+        prefetchBlock = yield* Effect.tryPromise({
           try: () =>
-            buildReviewPrefetchContext({
-              linearAuth,
-              issueRef: event.issue!.id,
-              ...(secrets.gitlab_token ? { gitlabToken: secrets.gitlab_token } : {}),
-              gitlabBase: reposConfig.gitlab_base,
-            }),
+            rule.id === "local-review"
+              ? buildReviewPrefetchContext({
+                  linearAuth,
+                  issueRef: event.issue!.id,
+                  ...(secrets.gitlab_token ? { gitlabToken: secrets.gitlab_token } : {}),
+                  gitlabBase: reposConfig.gitlab_base,
+                })
+              : buildPlanPrefetchContext({
+                  linearAuth,
+                  issueRef: event.issue!.id,
+                  ...(secrets.gitlab_token ? { gitlabToken: secrets.gitlab_token } : {}),
+                  gitlabBase: reposConfig.gitlab_base,
+                  reposConfig,
+                }),
           catch: (cause) => new ReceiverOperationError({ cause }),
         }).pipe(Effect.orElseSucceed(() => null));
       }
@@ -739,7 +814,7 @@ const make = Effect.gen(function* () {
     const fullPrompt = [
       ...(skillBlock ? [skillBlock, "---"] : []),
       promptBody,
-      ...(reviewPrefetchBlock ? ["---", reviewPrefetchBlock] : []),
+      ...(prefetchBlock ? ["---", prefetchBlock] : []),
       "---",
       ctxLines.join("\n"),
     ].join("\n\n");

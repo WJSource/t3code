@@ -183,8 +183,19 @@ for (const fileName of ruleFiles) {
     if (rule.action?.on_failure?.remove_label === "!running") {
       delete rule.action.on_failure.remove_label;
     }
+    if (rule.id === "delegate-plan" && (rule.action?.timeout_s ?? 0) < 1500) {
+      rule.action.timeout_s = 1500;
+    }
     if (rule.id === "delegate-implement" && (rule.action?.timeout_s ?? 0) < 2700) {
       rule.action.timeout_s = 2700;
+    }
+    if (rule.id === "delegate-implement-art") {
+      if ((rule.action?.timeout_s ?? 0) < 3600) {
+        rule.action.timeout_s = 3600;
+      }
+      if (rule.action?.type === "remote_target" && (rule.action.lease_ttl_s ?? 0) < 3600) {
+        rule.action.lease_ttl_s = 3600;
+      }
     }
     if (rule.action?.type === "thread" || rule.action?.type === "remote_target") {
       rule.action.auto_set_in_progress = true;
@@ -315,6 +326,7 @@ const HANDOFF_SNIPPETS_BY_RULE = {
   "delegate-plan": `
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
+- **单单颗粒度约束（防超时）**：拆分 \`!game-asset\` 美术子单时，每张子单严格控制在 **3–5 组核心资产以内**（如战场底图/路径、塔与敌人精灵、基础 UI 与音效分单），严禁把整阶段全量美术塞进一张单。
 - 规划完成并写回原单评论后，使用**单次** Linear API 更新直接完成阶段交接，然后立即结束 Turn：
   - **直接实施**：一次性移除 \`!plan\` 并添加 \`!implement\`（保留其他标签）。
   - **拆分子单**：若工单带 \`!milestone-auto\` 或方案已确认，直接按 \`work-breakdown\` 建好子单后移除 \`!plan\`；需人工拍板时保留 \`!plan\` 并将状态设为 \`Blocked\`。

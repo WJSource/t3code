@@ -28,6 +28,7 @@ import {
   buildDingTalkNotifyMessage,
   buildNextMilestoneIssueSpec,
   buildT3ThreadUrl,
+  countRecentRuleTimeouts,
   detectMilestoneFromIssue,
   extractCharterMilestoneSection,
   extractGitLabMrRefs,
@@ -602,5 +603,56 @@ action:
     expect(acceptMsg.title).toBe("需要你验收：LAB-494");
     expect(acceptMsg.text).not.toContain("点击进入对话");
     expect(acceptMsg.text).toContain("!accepted");
+  });
+
+  it("recovers timed-out plan/implement deliveries with completed comments and counts recent timeouts for circuit breaking", () => {
+    expect(
+      isTimedOutDeliveryAlreadyCompleted("delegate-plan", "2026-12-17T09:40:00.000Z", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!plan", "!devin"],
+        comments: [
+          {
+            createdAt: "2026-12-17T09:54:11.000Z",
+            body: "## M2 正式配表规划（!plan）\n\n## 拆分结论\n交付方式：拆分",
+          },
+        ],
+      }),
+    ).toBe(true);
+
+    expect(
+      isTimedOutDeliveryAlreadyCompleted("delegate-implement", "2026-12-17T10:00:00.000Z", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!implement", "!devin"],
+        comments: [
+          {
+            createdAt: "2026-12-17T10:15:16.000Z",
+            body: "MR：http://192.168.0.11/autoai/three-wave-td/merge_requests/7",
+          },
+        ],
+      }),
+    ).toBe(true);
+
+    const nowMs = Date.parse("2026-12-17T10:20:00.000Z");
+    const count = countRecentRuleTimeouts(
+      [
+        {
+          createdAt: "2026-12-17T09:39:37.000Z",
+          body: "【T3 Code 美术机执行失败】规则 `delegate-implement-art`：Timed out after 1800s。",
+        },
+        {
+          createdAt: "2026-12-17T10:09:43.000Z",
+          body: "【T3 Code 美术机执行失败】规则 `delegate-implement-art`：Timed out after 1800s。",
+        },
+        {
+          createdAt: "2026-12-16T01:00:00.000Z",
+          body: "【T3 Code 美术机执行失败】规则 `delegate-implement-art`：Timed out after 1800s。",
+        },
+      ],
+      ["delegate-implement-art"],
+      nowMs,
+    );
+    expect(count).toBe(2);
   });
 });

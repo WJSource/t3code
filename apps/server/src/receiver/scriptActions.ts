@@ -932,6 +932,87 @@ export const buildReviewPrefetchContext = async (params: {
   }
 };
 
+export const buildPlanPrefetchContext = async (params: {
+  readonly linearAuth: string;
+  readonly issueRef: string;
+  readonly gitlabToken?: string;
+  readonly gitlabBase?: string;
+  readonly reposConfig?: ReceiverReposConfig;
+}): Promise<string | null> => {
+  try {
+    const info = await fetchLinearIssue(params.linearAuth, params.issueRef);
+    if (!info) return null;
+    const { issue, children } = info;
+    const lines: Array<string> = [
+      "## 预取上下文（0-model 自动拉取，请直接基于以下实况规划，勿重复探索）",
+      `- 工单：${issue.identifier} | 状态：${issue.stateName} | 标签：${issue.labels.join(", ") || "无"}`,
+    ];
+    if (children && children.length > 0) {
+      lines.push(
+        `- 已有子单（${children.length}）：\n${children.map((c) => `  - ${c.identifier} [${c.stateName}] ${c.title}`).join("\n")}`,
+      );
+    } else {
+      lines.push("- 已有子单：无");
+    }
+    const repo = params.reposConfig
+      ? resolveRepoForText(`${issue.title}\n${issue.description}`, params.reposConfig)
+      : null;
+    if (repo && params.gitlabToken) {
+      const glBase = (
+        params.gitlabBase ??
+        params.reposConfig?.gitlab_base ??
+        "http://192.168.0.11"
+      ).replace(/\/+$/u, "");
+      const enc = encodeURIComponent(repo.gitlab_path);
+      const defaultBranch = repo.default_branch ?? "master";
+      const branchRes = await gitlabApiFetch<{ readonly commit?: { readonly id?: string } }>(
+        glBase,
+        params.gitlabToken,
+        `/projects/${enc}/repository/branches/${encodeURIComponent(defaultBranch)}`,
+      );
+      const headSha = branchRes.ok ? branchRes.data?.commit?.id : undefined;
+      lines.push(
+        `- 目标仓库：${repo.gitlab_path} | 默认分支：${defaultBranch}${headSha ? ` @ ${headSha.slice(0, 12)}` : ""}`,
+      );
+      const charterRes = await gitlabApiFetch<{ readonly content?: string }>(
+        glBase,
+        params.gitlabToken,
+        `/projects/${enc}/repository/files/${encodeURIComponent("spec/project-charter.md")}?ref=${encodeURIComponent(defaultBranch)}`,
+      );
+      if (charterRes.ok && charterRes.data?.content) {
+        const charterText = Buffer.from(charterRes.data.content, "base64").toString("utf8");
+        const detected = detectMilestoneFromIssue(issue)?.milestone ?? null;
+        const section = detected ? extractCharterMilestoneSection(charterText, detected) : null;
+        if (section) {
+          lines.push(`- 立项冻结包 ${detected} 章节摘要：\n${section.slice(0, 2200)}`);
+        }
+      }
+    }
+    return lines.join("\n");
+  } catch {
+    return null;
+  }
+};
+
+export const countRecentRuleTimeouts = (
+  comments: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>,
+  ruleIds: ReadonlyArray<string>,
+  nowMs: number,
+  windowMs = 6 * 60 * 60 * 1000,
+): number => {
+  const cutoff = nowMs - windowMs;
+  let count = 0;
+  for (const c of comments) {
+    const ts = Date.parse(c.createdAt);
+    if (Number.isFinite(ts) && ts < cutoff) continue;
+    if (!/Timed out after \d+s/u.test(c.body)) continue;
+    if (ruleIds.some((id) => c.body.includes(`\`${id}\``))) {
+      count += 1;
+    }
+  }
+  return count;
+};
+
 export const isTimedOutDeliveryAlreadyCompleted = (
   ruleId: string,
   startedAtIso: string,
@@ -948,18 +1029,32 @@ export const isTimedOutDeliveryAlreadyCompleted = (
   if (latest.stateName === "Blocked") {
     return true;
   }
+  const newComments = latest.comments.filter((c) => c.createdAt >= startedAtIso);
   if (ruleId === "local-review") {
     if (!latest.labels.includes("!review")) {
       return true;
     }
-    const newComments = latest.comments.filter((c) => c.createdAt >= startedAtIso);
     return newComments.length > 0 && hasLatestReviewApproval(latest.comments);
   }
   if (ruleId === "delegate-plan") {
-    return !latest.labels.includes("!plan");
+    if (!latest.labels.includes("!plan")) {
+      return true;
+    }
+    return newComments.some(
+      (c) =>
+        !/Timed out after \d+s|执行失败|规划失败/u.test(c.body) &&
+        /(?:##\s*[^\n]*规划|##\s*拆分结论|拆分结论\s*[:：]|交付方式\s*[:：])/u.test(c.body),
+    );
   }
   if (ruleId === "delegate-implement" || ruleId === "delegate-implement-art") {
-    return !latest.labels.includes("!implement");
+    if (!latest.labels.includes("!implement")) {
+      return true;
+    }
+    return newComments.some(
+      (c) =>
+        !/Timed out after \d+s|执行失败|实现失败/u.test(c.body) &&
+        /\/merge_requests\/\d+/u.test(c.body),
+    );
   }
   if (ruleId === "delegate-triage") {
     return !latest.labels.includes("!triage");
