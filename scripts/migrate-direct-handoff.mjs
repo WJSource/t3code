@@ -327,6 +327,7 @@ const HANDOFF_SNIPPETS_BY_RULE = {
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
 - **单单颗粒度约束（防超时）**：拆分 \`!game-asset\` 美术子单时，每张子单严格控制在 **3–5 组核心资产以内**（如战场底图/路径、塔与敌人精灵、基础 UI 与音效分单），严禁把整阶段全量美术塞进一张单。
+- **新建子单必填字段（防孤儿单卡死）**：建子单时**必须**继承父单的 \`projectId\`、\`projectMilestoneId\` 与 \`!milestone-auto\`（若父单有），且**必须带阶段标签**：直接实施子单（如 \`!document\` / \`!game-feature\` / \`!game-config\` / \`!game-asset\`）必带 \`!implement\`，仍需规划的父单型子单（\`!gameplay\` / \`!game-system\`）必带 \`!plan\`，严禁建出无阶段标签的子单。
 - 规划完成并写回原单评论后，使用**单次** Linear API 更新直接完成阶段交接，然后立即结束 Turn：
   - **直接实施**：一次性移除 \`!plan\` 并添加 \`!implement\`（保留其他标签）。
   - **拆分子单**：若工单带 \`!milestone-auto\` 或方案已确认，直接按 \`work-breakdown\` 建好子单后移除 \`!plan\`；需人工拍板时保留 \`!plan\` 并将状态设为 \`Blocked\`。
@@ -336,7 +337,16 @@ const HANDOFF_SNIPPETS_BY_RULE = {
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
 - **父单集成分支规则**：若上下文给出「目标合并分支（MR target_branch）」为父单集成分支（\`integration/<parent-id>\`），创建 MR 时 \`target_branch\` **必须**设为该集成分支，严禁直接提向 \`master\`。
-- 推送分支、创建/更新 MR 并将交付摘要写回 Linear 评论后，使用**单次** Linear API 更新直接完成交接，然后**立即结束 Turn**（严禁等待 GitLab CI 跑完）：
+- 推送分支、创建/更新 MR（交付就绪时去掉 \`WIP:\` 前缀）并将交付摘要写回 Linear 评论后，使用**单次** Linear API 更新直接完成交接，然后**立即结束 Turn**（严禁等待 GitLab CI 跑完）：
+  - **交付完成**：一次性移除 \`!implement\` 并添加 \`!review\`（若原单残留 \`!running\`/\`!finished\` 一并移除）。
+  - **遇故障需独立调查**：写明现象与证据后，一次性移除 \`!implement\` 并添加 \`!triage\`。
+  - **需人工决策/缺权限**：写明阻塞原因并将状态设为 \`Blocked\`（保留 \`!implement\`）。
+`,
+  "delegate-implement-art": `
+## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
+- **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
+- **父单集成分支规则**：若上下文给出「目标合并分支（MR target_branch）」为父单集成分支（\`integration/<parent-id>\`），创建 MR 时 \`target_branch\` **必须**设为该集成分支，严禁直接提向 \`master\`。
+- 推送分支、创建/更新 MR（**交付就绪时必须去掉 \`WIP:\` 前缀**）并将交付摘要写回 Linear 评论后，使用**单次** Linear API 更新直接完成交接，然后**立即结束 Turn**（严禁等待 GitLab CI 跑完，也严禁在已存在完整 MR 时只评论不换标签）：
   - **交付完成**：一次性移除 \`!implement\` 并添加 \`!review\`（若原单残留 \`!running\`/\`!finished\` 一并移除）。
   - **遇故障需独立调查**：写明现象与证据后，一次性移除 \`!implement\` 并添加 \`!triage\`。
   - **需人工决策/缺权限**：写明阻塞原因并将状态设为 \`Blocked\`（保留 \`!implement\`）。
