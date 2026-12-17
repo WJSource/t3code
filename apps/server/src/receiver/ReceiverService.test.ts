@@ -510,7 +510,7 @@ action:
     });
     expect(spec.title).toBe("[三波守线] M2 玩法循环半成品交付");
     expect(spec.stateName).toBe("Todo");
-    expect(spec.labelNames).toEqual(["!gameplay", "!devin"]);
+    expect(spec.labelNames).toEqual(["!gameplay", "!devin", "!plan"]);
     expect(spec.labelNames).not.toContain("!milestone-auto");
     expect(spec.description).toContain("来源：`autoai/three-wave-td:M2`");
     expect(spec.description).toContain("两章各三关");

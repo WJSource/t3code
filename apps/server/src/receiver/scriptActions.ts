@@ -372,7 +372,7 @@ export const buildNextMilestoneIssueSpec = (params: {
     description,
     marker,
     stateName: "Todo",
-    labelNames: ["!gameplay", "!devin"],
+    labelNames: ["!gameplay", "!devin", "!plan"],
   };
 };
 
