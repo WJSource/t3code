@@ -64,6 +64,33 @@ for (const fileName of ruleFiles) {
     continue;
   }
 
+  if (rule.id === "dingtalk-blocked-notify") {
+    const updated = {
+      ...rule,
+      name: "钉钉提醒（方案就绪 / 人工验收）",
+      enabled: true,
+      description:
+        "由 human-decision-assist 生成方案后链式触发（Blocked 场景），或监听 !review 需人工验收工单直接触发，发送带处理 Agent 直达链接的钉钉卡片。",
+      trigger: {
+        source: "linear",
+        events: ["status_changed", "label_added"],
+        when: {
+          state: ["Todo", "In Progress", "In Review"],
+          has_labels: ["!review"],
+        },
+      },
+      action: {
+        type: "script",
+        script: "dingtalk_notify",
+      },
+    };
+    log(`update dingtalk-blocked-notify for human-decision-assist chaining (${fileName})`);
+    if (!dryRun) {
+      NodeFS.writeFileSync(fullPath, YAML.stringify(updated), "utf8");
+    }
+    continue;
+  }
+
   if (rule.id === "route-review") {
     const updated = {
       id: "route-review",
@@ -219,6 +246,69 @@ const milestoneAdvanceRule = {
 log(`write milestone advance rule -> ${NodePath.basename(milestoneAdvanceRulePath)}`);
 if (!dryRun) {
   NodeFS.writeFileSync(milestoneAdvanceRulePath, YAML.stringify(milestoneAdvanceRule), "utf8");
+}
+
+const promptsDir = NodePath.join(automationsDir, "prompts");
+const humanDecisionPromptRel = "prompts/human-decision-assist.md";
+const humanDecisionPromptPath = NodePath.join(automationsDir, humanDecisionPromptRel);
+const humanDecisionPromptContent = `# 阻塞 / 待决工单人工协同处理（方案先行，拍板代办）
+
+你是负责人的专属工单处理 Agent。当 Linear 工单进入 \`Blocked\` 需要负责人介入时，本会话会自动启动，并在整理好方案后通过钉钉通知负责人一键直达本对话。
+
+## 首轮任务（整理现状与可选方案，严禁擅自改动工单）
+1. 只读核对当前 Linear 工单（拉取描述、最近评论、子单列表、关联 MR/CI 与最近失败原因）。
+2. **严禁在首轮擅自修改 Linear 工单状态、标签、建子单或合并 MR**。
+3. 在本对话中用中文输出简明结构化简报（不要废话、不要贴大段日志）：
+   - **当前现状**：1~3 句话说明卡点与关键事实（例如规划其实已写完只是超时、缺少某权限、某测试失败、或等待范围拍板）。
+   - **可选方案（方案 A / B / C）**：给出 2~3 个具体可执行方案，每项一行说明做法、影响与取舍，并标出推荐方案。
+   - **下一步提示**：明确告知负责人「直接回复方案编号（如“方案 A”）或补充修改意见，我立刻帮你处理 Linear 工单并推进」。
+4. 输出完毕后立即结束本轮 Turn（不要继续等待或轮询）。
+
+## 负责人回复拍板后的执行任务
+1. 当负责人在本对话中回复选定方案或修改意见后，严格按其决定执行全部 Linear 与仓库相关收口操作（例如：创建子单、配置 \`blocks\` 依赖、调整状态与标签、解除 \`Blocked\`、写回清晰的拍板回执评论）。
+2. 完成后核对下游自动化（如 \`delegate-plan\` / \`delegate-implement\` / \`route-review\`）是否已正常接手，并向负责人简明汇报结果与新建工单链接。
+`;
+log(`write human decision prompt -> ${humanDecisionPromptRel}`);
+if (!dryRun) {
+  NodeFS.mkdirSync(promptsDir, { recursive: true });
+  NodeFS.writeFileSync(humanDecisionPromptPath, humanDecisionPromptContent, "utf8");
+}
+
+const humanDecisionRulePath = NodePath.join(rulesDir, "28-human-decision-assist.yaml");
+const humanDecisionRule = {
+  id: "human-decision-assist",
+  name: "Linear · 阻塞工单方案整理与人工拍板协同",
+  enabled: true,
+  description:
+    "监听工单进入 Blocked，自动起一个专属 Agent Thread 整理现状与可选方案；完成后链式触发钉钉提醒（附本 Thread 一键直达链接），负责人拍板后由该 Agent 代办 Linear 操作。",
+  trigger: {
+    source: "linear",
+    events: ["status_changed", "label_added"],
+    when: {
+      state: ["Blocked"],
+    },
+  },
+  action: {
+    type: "thread",
+    provider: "devin-acp",
+    model: "swe-2-1-medium",
+    runtime_mode: "full-access",
+    workspace: "readonly_repo",
+    prompt_file: humanDecisionPromptRel,
+    auto_archive_thread: false,
+    auto_set_in_progress: false,
+    timeout_s: 300,
+    on_success: {
+      enqueue_rule: "dingtalk-blocked-notify",
+    },
+    on_failure: {
+      notify_dingtalk: true,
+    },
+  },
+};
+log(`write human decision assist rule -> ${NodePath.basename(humanDecisionRulePath)}`);
+if (!dryRun) {
+  NodeFS.writeFileSync(humanDecisionRulePath, YAML.stringify(humanDecisionRule), "utf8");
 }
 
 const HANDOFF_SNIPPETS_BY_RULE = {

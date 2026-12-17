@@ -11,6 +11,7 @@ import {
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -23,12 +24,14 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { resolveHeadlessConnectionString } from "../startupAccess.ts";
 import {
   commentOnLinearIssue,
   fetchLinearIssue,
@@ -64,6 +67,7 @@ import {
 } from "./ruleStore.ts";
 import {
   buildReviewPrefetchContext,
+  buildT3ThreadUrl,
   ensureGitLabIntegrationBranch,
   executeScriptAction,
   forwardToRemoteTarget,
@@ -207,6 +211,9 @@ const nowIso = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
+  const platform = yield* HostProcess.Platform;
+  const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
+  const environmentId = yield* serverEnvironment.getEnvironmentId;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projects = yield* ProjectService.ProjectService;
   const launches = yield* ThreadLaunch.ThreadLaunchService;
@@ -303,11 +310,36 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const resolveThreadUrlForEvent = (
+    event: NormalizedEvent,
+    overrideThreadId?: string,
+  ): string | null => {
+    const issueKey = event.issue?.identifier ?? event.gitlab?.issueKey;
+    let threadId = overrideThreadId ?? event.sourceThreadId;
+    if (!threadId && issueKey) {
+      const recent = readRecentRuns(storePaths, 100);
+      const assistRun = recent.find(
+        (r) => r.issueKey === issueKey && r.ruleId === "human-decision-assist" && r.threadId,
+      );
+      const anyRun = assistRun ?? recent.find((r) => r.issueKey === issueKey && r.threadId);
+      threadId = anyRun?.threadId;
+    }
+    if (!threadId) return null;
+    const baseUrl =
+      process.env.T3_PUBLIC_URL?.trim() ||
+      resolveHeadlessConnectionString(config.host, config.port, {
+        privateNetworkOnly: config.privateNetworkOnly,
+        platform,
+      });
+    return buildT3ThreadUrl({ baseUrl, environmentId, threadId });
+  };
+
   const applyThreadFailureAction = Effect.fn("ReceiverService.applyThreadFailureAction")(function* (
     rule: ReceiverRule,
     action: ReceiverThreadAction,
     event: NormalizedEvent,
     reason: string,
+    failedThreadId?: string,
   ) {
     const secrets = loadSecretsFromDisk(storePaths);
     const linearAuth = event.linearAuth ?? secrets.linear_api_key;
@@ -350,6 +382,28 @@ const make = Effect.gen(function* () {
         catch: (cause) => new ReceiverOperationError({ cause }),
       }).pipe(Effect.ignore);
     }
+    if (onFailure.notify_dingtalk) {
+      const notifyNow = yield* nowIso;
+      yield* Effect.tryPromise({
+        try: () =>
+          executeScriptAction(
+            { type: "script", script: "dingtalk_notify" },
+            {
+              ...event,
+              eventType: `failed_from:${rule.id}`,
+              ...(failedThreadId ? { sourceThreadId: failedThreadId } : {}),
+            },
+            secrets,
+            {
+              dedupeFile: NodePath.join(storePaths.automationsDir, "dingtalk-dedupe.json"),
+              nowIso: notifyNow,
+              reposConfig: loadReposConfigFromDisk(storePaths),
+              threadUrl: resolveThreadUrlForEvent(event, failedThreadId),
+            },
+          ),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+    }
   });
 
   const runRule = Effect.fn("ReceiverService.runRule")(function* (
@@ -370,6 +424,7 @@ const make = Effect.gen(function* () {
             dedupeFile: NodePath.join(storePaths.automationsDir, "dingtalk-dedupe.json"),
             nowIso: startedAt,
             reposConfig: loadReposConfigFromDisk(storePaths),
+            threadUrl: resolveThreadUrlForEvent(event),
           }),
         catch: (cause) => new ReceiverOperationError({ cause }),
       }).pipe(
@@ -879,12 +934,19 @@ const make = Effect.gen(function* () {
               ...event,
               eventType: `chained_from:${rule.id}`,
               idempotencyKey: `chain:${nextRule.id}:${issueKey ?? nextRunId}`,
+              sourceThreadId: launched.threadId,
             },
             nextRunId,
           );
         }
       } else if (!succeeded) {
-        yield* applyThreadFailureAction(rule, action, event, finishedRecord.summary);
+        yield* applyThreadFailureAction(
+          rule,
+          action,
+          event,
+          finishedRecord.summary,
+          launched.threadId,
+        );
       }
     }).pipe(
       Effect.catch((err) =>

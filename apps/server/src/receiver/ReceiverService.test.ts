@@ -25,7 +25,9 @@ import {
   updateRuleOnDisk,
 } from "./ruleStore.ts";
 import {
+  buildDingTalkNotifyMessage,
   buildNextMilestoneIssueSpec,
+  buildT3ThreadUrl,
   detectMilestoneFromIssue,
   extractCharterMilestoneSection,
   extractGitLabMrRefs,
@@ -556,5 +558,49 @@ action:
     expect(failRes.blocked).toBe(true);
     expect(failRes.commentBody).toContain("里程碑出包失败");
     expect(failRes.commentBody).toContain("BUILD_BOOM");
+  });
+
+  it("builds direct T3 Code agent thread URLs and includes them in DingTalk notifications", () => {
+    const threadUrl = buildT3ThreadUrl({
+      baseUrl: "http://192.168.8.91:3873/",
+      environmentId: "env-mac-01",
+      threadId: "receiver:human-decision-assist:abc123456789",
+    });
+    expect(threadUrl).toBe(
+      "http://192.168.8.91:3873/threads/env-mac-01/receiver%3Ahuman-decision-assist%3Aabc123456789",
+    );
+    expect(buildT3ThreadUrl({ baseUrl: "http://192.168.8.91:3873", threadId: "t1" })).toBeNull();
+
+    const blockedMsg = buildDingTalkNotifyMessage({
+      issue: {
+        identifier: "LAB-494",
+        title: "[三波守线] M2 玩法循环半成品交付",
+        stateName: "Blocked",
+        labels: ["!gameplay", "!devin", "!plan"],
+        url: "https://linear.app/wenjingai/issue/LAB-494",
+      },
+      isManualAcceptance: false,
+      threadUrl,
+      assistantReady: true,
+    });
+    expect(blockedMsg.title).toBe("需要你处理：LAB-494");
+    expect(blockedMsg.text).toContain("直达处理 Agent（已整理方案等你拍板）");
+    expect(blockedMsg.text).toContain(`[点击进入对话](${threadUrl})`);
+    expect(blockedMsg.text).toContain("[LAB-494](https://linear.app/wenjingai/issue/LAB-494)");
+
+    const acceptMsg = buildDingTalkNotifyMessage({
+      issue: {
+        identifier: "LAB-494",
+        title: "[三波守线] M2 玩法循环半成品交付",
+        stateName: "In Review",
+        labels: ["!gameplay", "!review"],
+        url: "https://linear.app/wenjingai/issue/LAB-494",
+      },
+      isManualAcceptance: true,
+      threadUrl: null,
+    });
+    expect(acceptMsg.title).toBe("需要你验收：LAB-494");
+    expect(acceptMsg.text).not.toContain("点击进入对话");
+    expect(acceptMsg.text).toContain("!accepted");
   });
 });

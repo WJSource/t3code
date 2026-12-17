@@ -15,7 +15,12 @@ import {
 } from "./linearClient.ts";
 import { resolveRepoForText } from "./matcher.ts";
 import type { ReceiverSecrets } from "./ruleStore.ts";
-import type { NormalizedEvent, ReceiverReposConfig, ReceiverScriptAction } from "./types.ts";
+import type {
+  NormalizedEvent,
+  NormalizedIssue,
+  ReceiverReposConfig,
+  ReceiverScriptAction,
+} from "./types.ts";
 
 export interface ScriptActionResult {
   readonly ok: boolean;
@@ -125,6 +130,48 @@ export const runAssetGuardSync = (event: NormalizedEvent): ScriptActionResult =>
   } finally {
     NodeFS.rmSync(tmpDir, { recursive: true, force: true });
   }
+};
+
+export const buildT3ThreadUrl = (params: {
+  readonly baseUrl?: string;
+  readonly environmentId?: string;
+  readonly threadId?: string;
+}): string | null => {
+  const baseUrl = params.baseUrl?.trim().replace(/\/+$/u, "");
+  const environmentId = params.environmentId?.trim();
+  const threadId = params.threadId?.trim();
+  if (!baseUrl || !environmentId || !threadId) return null;
+  return `${baseUrl}/threads/${encodeURIComponent(environmentId)}/${encodeURIComponent(threadId)}`;
+};
+
+export const buildDingTalkNotifyMessage = (params: {
+  readonly issue: Pick<NormalizedIssue, "identifier" | "title" | "stateName" | "labels" | "url">;
+  readonly isManualAcceptance: boolean;
+  readonly threadUrl?: string | null;
+  readonly assistantReady?: boolean;
+}): { readonly title: string; readonly text: string } => {
+  const { issue, isManualAcceptance, threadUrl, assistantReady } = params;
+  const title = isManualAcceptance
+    ? `需要你验收：${issue.identifier}`
+    : `需要你处理：${issue.identifier}`;
+  const bodyLines = [
+    `**${issue.identifier}** ${issue.title}`,
+    `状态：\`${issue.stateName}\` ｜ 标签：${issue.labels.join(", ") || "无"}`,
+  ];
+  if (threadUrl) {
+    const agentLabel = isManualAcceptance
+      ? "直达验收/处理 Agent"
+      : assistantReady
+        ? "直达处理 Agent（已整理方案等你拍板）"
+        : "直达处理 Agent";
+    bodyLines.push(`**${agentLabel}**：[点击进入对话](${threadUrl})`);
+  }
+  bodyLines.push(
+    isManualAcceptance
+      ? `Linear 工单（复核后加 \`!accepted\`）：[${issue.identifier}](${issue.url})`
+      : `Linear 工单：[${issue.identifier}](${issue.url})`,
+  );
+  return { title, text: bodyLines.join("\n\n") };
 };
 
 const sendDingTalkMarkdown = async (
@@ -1035,6 +1082,7 @@ export const executeScriptAction = async (
     readonly dedupeFile?: string;
     readonly nowIso?: string;
     readonly reposConfig?: ReceiverReposConfig;
+    readonly threadUrl?: string | null;
   },
 ): Promise<ScriptActionResult> => {
   const linearAuth = event.linearAuth ?? secrets.linear_api_key;
@@ -1223,17 +1271,13 @@ export const executeScriptAction = async (
         }
       }
 
-      const title = isManualAcceptance
-        ? `需要你验收：${effectiveIssue.identifier}`
-        : `需要你处理：${effectiveIssue.identifier}`;
-      const bodyLines = [
-        `**${effectiveIssue.identifier}** ${effectiveIssue.title}`,
-        `状态：\`${effectiveIssue.stateName}\` ｜ 标签：${effectiveIssue.labels.join(", ") || "无"}`,
-        isManualAcceptance
-          ? `请前往 Linear 复核并添加 \`!accepted\`：${effectiveIssue.url}`
-          : `工单处于阻塞/异常，请查看处理：${effectiveIssue.url}`,
-      ];
-      const sent = await sendDingTalkMarkdown(webhookUrl, title, bodyLines.join("\n\n"));
+      const { title, text } = buildDingTalkNotifyMessage({
+        issue: effectiveIssue,
+        isManualAcceptance,
+        threadUrl: options?.threadUrl ?? null,
+        assistantReady: event.eventType === "chained_from:human-decision-assist",
+      });
+      const sent = await sendDingTalkMarkdown(webhookUrl, title, text);
       if (sent) {
         recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
       }

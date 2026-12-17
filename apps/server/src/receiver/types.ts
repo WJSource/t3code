@@ -137,6 +137,7 @@ export interface NormalizedEvent {
   readonly issue?: NormalizedIssue;
   readonly legacyTaskKey?: string;
   readonly linearAuth?: string;
+  readonly sourceThreadId?: string;
   readonly rawPayload: Record<string, unknown>;
   readonly gitlab?: {
     readonly eventKind: string;
