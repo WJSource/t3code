@@ -163,12 +163,21 @@ export const saveHandoffLedger = (filePath: string, data: HandoffLedgerData): vo
 
 export const DEFAULT_DELEGATE_ROUTING_CONFIG: DelegateRoutingConfig = {
   agents: {
+    "autodev-local": "f164cca3-f39e-4354-bb87-23266eb88dab",
     "codex-art": "8fd4f815-f5a8-4e4e-94eb-f9cc680e2567",
     codex: "dfccfed3-474b-44aa-a22f-5c1e350421d8",
     build: "c70ea53e-a141-454d-929b-16d211c4b207",
     "github-copilot": "68439e1f-3719-4a68-98ba-1536489b439a",
   },
-  routes: [{ deliver_type: "!game-asset", stage: "!implement", agent: "codex-art" }],
+  default_agent: "autodev-local",
+  routes: [
+    { deliver_type: "!game-asset", stage: "!implement", agent: "codex-art" },
+    { stage: "!plan", agent: "autodev-local" },
+    { stage: "!implement", agent: "autodev-local" },
+    { stage: "!review", agent: "autodev-local" },
+    { stage: "!triage", agent: "autodev-local" },
+    { stage: "!accept", agent: "autodev-local" },
+  ],
 };
 
 export const saveDelegateRoutingConfig = (

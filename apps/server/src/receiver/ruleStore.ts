@@ -21,6 +21,8 @@ const DEFAULT_REPOS_CONFIG: ReceiverReposConfig = {
 export interface ReceiverSecrets {
   readonly linear_api_key?: string;
   readonly linear_webhook_secret?: string;
+  readonly linear_agent_token?: string;
+  readonly linear_agent_webhook_secret?: string;
   readonly gitlab_webhook_token?: string;
   readonly receiver_token?: string;
   readonly dingtalk_webhook_url?: string;

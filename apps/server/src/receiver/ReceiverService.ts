@@ -584,6 +584,12 @@ const make = Effect.gen(function* () {
     if (!linearAuth) return;
 
     if (params.event.agentSession?.id) {
+      const rawAgentToken = secrets.linear_agent_token?.trim();
+      const agentAuth = rawAgentToken
+        ? rawAgentToken.startsWith("Bearer ")
+          ? rawAgentToken
+          : `Bearer ${rawAgentToken}`
+        : linearAuth;
       const activityType =
         params.status === "running"
           ? "action"
@@ -596,13 +602,21 @@ const make = Effect.gen(function* () {
           : (params.summary ?? `本地执行状态：${params.status}`);
       yield* Effect.tryPromise({
         try: () =>
-          emitLinearAgentActivity(linearAuth, {
+          emitLinearAgentActivity(agentAuth, {
             agentSessionId: params.event.agentSession!.id,
             type: activityType,
             body: activityBody,
           }),
         catch: (cause) => new ReceiverOperationError({ cause }),
-      }).pipe(Effect.ignore);
+      }).pipe(
+        Effect.tapError((err) =>
+          Effect.logWarning("emitLinearAgentActivity failed", {
+            agentSessionId: params.event.agentSession!.id,
+            error: String(err.cause),
+          }),
+        ),
+        Effect.ignore,
+      );
     }
 
     if (params.syncLabels !== false && !params.event.agentSession?.id) {
@@ -1879,7 +1893,11 @@ const make = Effect.gen(function* () {
       function* (rawBody, headers) {
         const secrets = loadSecretsFromDisk(storePaths);
         const sig = headers["linear-signature"];
-        if (!verifyLinearSignature(rawBody, sig, secrets.linear_webhook_secret)) {
+        const sigValid =
+          verifyLinearSignature(rawBody, sig, secrets.linear_webhook_secret) ||
+          (Boolean(secrets.linear_agent_webhook_secret) &&
+            verifyLinearSignature(rawBody, sig, secrets.linear_agent_webhook_secret));
+        if (!sigValid) {
           yield* Effect.logWarning("Linear webhook rejected: invalid signature", {
             delivery: headers["linear-delivery"],
           });
