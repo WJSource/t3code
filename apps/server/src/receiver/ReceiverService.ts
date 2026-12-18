@@ -1082,8 +1082,51 @@ const make = Effect.gen(function* () {
       ...(action.workspace === "readonly_repo"
         ? [`本地只读仓库路径：${workspaceRoot}（请只读检查，严禁重新 git clone 或修改工作区）`]
         : []),
+      ...(event.agentSession?.promptBody
+        ? [`用户在 Linear Agent 卡片中的指令/追问：${event.agentSession.promptBody}`]
+        : []),
       "请严格按以上指令执行并输出简短结果摘要。",
     ];
+    const handoffStageForRule = ((): {
+      readonly stage: string;
+      readonly outcomes: string;
+    } | null => {
+      if (!issueKey) return null;
+      if (rule.id === "delegate-plan") {
+        return {
+          stage: "!plan",
+          outcomes: "direct_implement | split_confirm | split_auto | need_triage | blocked",
+        };
+      }
+      if (rule.id === "delegate-implement") {
+        return {
+          stage: "!implement",
+          outcomes: "ready_for_review | direct_done | need_triage | blocked",
+        };
+      }
+      if (rule.id === "local-review") {
+        return {
+          stage: "!review",
+          outcomes: "approve | request_changes | need_triage | blocked",
+        };
+      }
+      if (rule.id === "delegate-triage") {
+        return {
+          stage: "!triage",
+          outcomes: "resolved_back_to_plan | resolved_back_to_implement | need_human | blocked",
+        };
+      }
+      return null;
+    })();
+    const handoffProtocolBlock = handoffStageForRule
+      ? [
+          "【阶段收尾强制交接协议（最高优先级，覆盖旧 Prompt 中的自由文本/route-review/!running 指令）】",
+          `本轮 ${handoffStageForRule.stage} 工作完成后，**必须**调用本机 CLI 提交结构化交接，由状态机自动完成发评、切阶段、路由 delegate、合 MR 与关单：`,
+          `\`/Users/wjai/.local/bin/autodev-handoff submit --issue ${issueKey} --stage ${handoffStageForRule.stage} --outcome <${handoffStageForRule.outcomes}> --summary "<一句话结论>"\``,
+          '（如有 MR，附 `--payload \'{"mrs":[{"url":"...","project_path":"...","mr_iid":1,"head_sha":"..."}]}\'`；如需拆单，附 `--payload \'{"subtasks":[...]}\'`）。',
+          "严禁只发自由文本评论（如“交后续 route-review 处理”）而不调用 `autodev-handoff submit`，严禁手动修改 `!running` / `!finished` 或阶段标签。",
+        ].join("\n")
+      : null;
     let prefetchBlock: string | null = null;
     if ((rule.id === "local-review" || rule.id === "delegate-plan") && event.issue) {
       const secrets = loadSecretsFromDisk(storePaths);
@@ -1114,6 +1157,7 @@ const make = Effect.gen(function* () {
       ...(skillBlock ? [skillBlock, "---"] : []),
       promptBody,
       ...(prefetchBlock ? ["---", prefetchBlock] : []),
+      ...(handoffProtocolBlock ? ["---", handoffProtocolBlock] : []),
       "---",
       ctxLines.join("\n"),
     ].join("\n\n");
