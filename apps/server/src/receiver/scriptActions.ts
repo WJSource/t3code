@@ -137,6 +137,71 @@ export const runAssetGuardSync = (event: NormalizedEvent): ScriptActionResult =>
   }
 };
 
+export const T3_RUN_STATUS_MARKER = "<!-- t3code:run-status -->";
+
+const formatDurationShort = (seconds: number): string => {
+  const safe = Math.max(0, Math.round(seconds));
+  if (safe < 60) return `${safe}s`;
+  const mins = Math.floor(safe / 60);
+  const remSec = safe % 60;
+  if (mins < 60) return remSec > 0 ? `${mins}m${remSec}s` : `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMin = mins % 60;
+  return remMin > 0 ? `${hours}h${remMin}m` : `${hours}h`;
+};
+
+const formatLocalClock = (iso: string): string => {
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed)) return iso;
+  // oxlint-disable-next-line effecttsgo/global-date -- local wall-clock display formatting for status comment
+  const d = new Date(parsed);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}-${dd} ${hh}:${mi}`;
+};
+
+export const buildLinearRunStatusComment = (params: {
+  readonly status: "running" | "completed" | "failed";
+  readonly ruleId: string;
+  readonly runnerLabel: string;
+  readonly model?: string | null;
+  readonly startedAt: string;
+  readonly finishedAt?: string;
+  readonly durationSeconds?: number;
+  readonly summary?: string;
+  readonly threadUrl?: string | null;
+}): string => {
+  const badge =
+    params.status === "running"
+      ? "🔄 **T3 Code 执行中**"
+      : params.status === "completed"
+        ? "✅ **T3 Code 已完成**"
+        : "❌ **T3 Code 执行失败**";
+  const headerParts = [badge, `规则：\`${params.ruleId}\``, `执行机：\`${params.runnerLabel}\``];
+  if (params.model) {
+    headerParts.push(`模型：\`${params.model}\``);
+  }
+
+  const detailParts: string[] = [`开始：\`${formatLocalClock(params.startedAt)}\``];
+  if (params.status !== "running" && params.finishedAt) {
+    detailParts.push(`结束：\`${formatLocalClock(params.finishedAt)}\``);
+  }
+  if (params.status !== "running" && params.durationSeconds !== undefined) {
+    detailParts.push(`耗时：\`${formatDurationShort(params.durationSeconds)}\``);
+  }
+  if (params.threadUrl) {
+    detailParts.push(`[查看会话日志](${params.threadUrl})`);
+  }
+
+  const lines = [T3_RUN_STATUS_MARKER, headerParts.join("｜"), detailParts.join("｜")];
+  if (params.status === "failed" && params.summary) {
+    lines.push(`原因：${params.summary.slice(0, 240)}`);
+  }
+  return lines.join("\n");
+};
+
 export const buildT3ThreadUrl = (params: {
   readonly baseUrl?: string;
   readonly environmentId?: string;

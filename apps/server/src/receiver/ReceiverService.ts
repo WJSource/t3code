@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import {
   CommandId,
@@ -42,6 +43,7 @@ import {
   setLinearIssueState,
   updateLinearIssueLabels,
   updateLinearIssueStateAndLabels,
+  upsertLinearStatusComment,
 } from "./linearClient.ts";
 import {
   matchRule,
@@ -69,6 +71,7 @@ import {
   updateRuleOnDisk,
 } from "./ruleStore.ts";
 import {
+  buildLinearRunStatusComment,
   buildPlanPrefetchContext,
   buildReviewPrefetchContext,
   buildT3ThreadUrl,
@@ -84,6 +87,7 @@ import {
   runAssetGuardSync,
   runLinearHealthWatchdog,
   shouldRunWatchdogTick,
+  T3_RUN_STATUS_MARKER,
 } from "./scriptActions.ts";
 import { resolveSlackBridgeConfig, runSlackAgentBridgeLoop } from "./SlackAgentBridge.ts";
 import {
@@ -116,6 +120,13 @@ const isReconcilerDisabled = (): boolean => {
 const isWatchdogDisabled = (): boolean => {
   const raw = (process.env.T3_RECEIVER_WATCHDOG_DISABLED ?? "").trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
+};
+
+const resolveLocalRunnerLabel = (): string => {
+  const custom = (process.env.T3_RECEIVER_NODE_NAME ?? "").trim();
+  if (custom) return custom;
+  const host = NodeOS.hostname().replace(/\.local$/u, "");
+  return host ? `本机 (${host})` : "Mac mini 本机";
 };
 
 const JsonRecordSchema = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
@@ -458,6 +469,74 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const formatRemoteRunnerLabel = (ruleId: string, targetUrl: string): string => {
+    const host = targetUrl
+      .replace(/^https?:\/\//u, "")
+      .replace(/\/.*$/u, "")
+      .replace(/:\d+$/u, "");
+    if (ruleId.includes("art")) {
+      return host ? `美术机 (${host})` : "美术机";
+    }
+    return host ? `远端节点 (${host})` : "远端节点";
+  };
+
+  const syncLinearRunStatus = Effect.fn("ReceiverService.syncLinearRunStatus")(function* (params: {
+    readonly event: NormalizedEvent;
+    readonly ruleId: string;
+    readonly status: "running" | "completed" | "failed";
+    readonly runnerLabel: string;
+    readonly model?: string | null;
+    readonly startedAt: string;
+    readonly finishedAt?: string;
+    readonly summary?: string;
+    readonly threadId?: string | null;
+    readonly syncLabels?: boolean;
+  }) {
+    if (!params.event.issue) return;
+    const secrets = loadSecretsFromDisk(storePaths);
+    const linearAuth = params.event.linearAuth ?? secrets.linear_api_key;
+    if (!linearAuth) return;
+
+    if (params.syncLabels !== false) {
+      const labelDelta =
+        params.status === "running"
+          ? { add: ["!running"], remove: ["!finished"] }
+          : params.status === "completed"
+            ? { add: ["!finished"], remove: ["!running"] }
+            : { remove: ["!running"] };
+      yield* Effect.tryPromise({
+        try: () => updateLinearIssueLabels(linearAuth, params.event.issue!.id, labelDelta),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+    }
+
+    const startMs = Date.parse(params.startedAt);
+    const endMs = params.finishedAt ? Date.parse(params.finishedAt) : Number.NaN;
+    const durationSeconds =
+      Number.isFinite(startMs) && Number.isFinite(endMs)
+        ? Math.max(0, Math.round((endMs - startMs) / 1000))
+        : undefined;
+    const threadUrl = params.threadId
+      ? resolveThreadUrlForEvent(params.event, params.threadId)
+      : null;
+    const body = buildLinearRunStatusComment({
+      status: params.status,
+      ruleId: params.ruleId,
+      runnerLabel: params.runnerLabel,
+      ...(params.model ? { model: params.model } : {}),
+      startedAt: params.startedAt,
+      ...(params.finishedAt ? { finishedAt: params.finishedAt } : {}),
+      ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+      ...(params.summary ? { summary: params.summary } : {}),
+      ...(threadUrl ? { threadUrl } : {}),
+    });
+    yield* Effect.tryPromise({
+      try: () =>
+        upsertLinearStatusComment(linearAuth, params.event.issue!.id, T3_RUN_STATUS_MARKER, body),
+      catch: (cause) => new ReceiverOperationError({ cause }),
+    }).pipe(Effect.ignore);
+  });
+
   const runRule = Effect.fn("ReceiverService.runRule")(function* (
     rule: ReceiverRule,
     event: NormalizedEvent,
@@ -603,6 +682,13 @@ const make = Effect.gen(function* () {
             catch: (cause) => new ReceiverOperationError({ cause }),
           }).pipe(Effect.ignore);
         }
+        yield* syncLinearRunStatus({
+          event,
+          ruleId: remoteAction.rule_id,
+          status: "running",
+          runnerLabel: formatRemoteRunnerLabel(remoteAction.rule_id, targetBase),
+          startedAt,
+        });
       }
       const record: ReceiverRunRecord = {
         runId,
@@ -973,6 +1059,16 @@ const make = Effect.gen(function* () {
         summary: `Thread launched (${action.provider}/${action.model})`,
       });
 
+      yield* syncLinearRunStatus({
+        event,
+        ruleId: rule.id,
+        status: "running",
+        runnerLabel: resolveLocalRunnerLabel(),
+        model: action.model,
+        startedAt,
+        threadId: launched.threadId,
+      });
+
       const run = launched.projection.runs.find((r) => r.userMessageId === messageId);
       if (!run) return;
 
@@ -1072,6 +1168,7 @@ const make = Effect.gen(function* () {
         }
       }
 
+      const finishedAt = yield* nowIso;
       const finishedRecord: ReceiverRunRecord = {
         ...queuedRecord,
         threadId: launched.threadId,
@@ -1081,9 +1178,21 @@ const make = Effect.gen(function* () {
           : waited.timedOut
             ? `Timed out after ${action.timeout_s ?? 600}s`
             : `Run ended with status=${waited.run?.status ?? "unknown"}`,
-        finishedAt: yield* nowIso,
+        finishedAt,
       };
       appendRunRecord(storePaths, finishedRecord);
+
+      yield* syncLinearRunStatus({
+        event,
+        ruleId: rule.id,
+        status: succeeded ? "completed" : "failed",
+        runnerLabel: resolveLocalRunnerLabel(),
+        model: action.model,
+        startedAt,
+        finishedAt,
+        summary: finishedRecord.summary,
+        threadId: launched.threadId,
+      });
 
       if (succeeded) {
         clearRuleFailure(rule.id, issueKey);
@@ -1127,11 +1236,22 @@ const make = Effect.gen(function* () {
       Effect.catch((err) =>
         Effect.gen(function* () {
           const msg = err instanceof Error ? err.message : String(err);
+          const failedAt = yield* nowIso;
           appendRunRecord(storePaths, {
             ...queuedRecord,
             status: "failed",
             summary: `Dispatch error: ${msg}`,
-            finishedAt: yield* nowIso,
+            finishedAt: failedAt,
+          });
+          yield* syncLinearRunStatus({
+            event,
+            ruleId: rule.id,
+            status: "failed",
+            runnerLabel: resolveLocalRunnerLabel(),
+            model: action.model,
+            startedAt,
+            finishedAt: failedAt,
+            summary: `Dispatch error: ${msg}`,
           });
           yield* applyThreadFailureAction(rule, action, event, msg);
         }),

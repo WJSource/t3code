@@ -39,9 +39,11 @@ import {
   buildDingTalkNotifyMessage,
   buildDotDingTalkBridgeMessage,
   buildDotmailMessage,
+  buildLinearRunStatusComment,
   buildWatchdogSlackMessage,
   resolveDueHeartbeatSlot,
   runLinearHealthWatchdog,
+  T3_RUN_STATUS_MARKER,
   buildNextMilestoneIssueSpec,
   buildT3ThreadUrl,
   countRecentRuleTimeouts,
@@ -1192,5 +1194,44 @@ action:
     expect(silentRes.ok).toBe(true);
     expect(silentRes.sentSlack).toBe(false);
     expect(silentRes.summary).toContain("slack=silent");
+  });
+
+  it("formats in-place Linear run status comments for running, completed, and failed states", () => {
+    const running = buildLinearRunStatusComment({
+      status: "running",
+      ruleId: "delegate-implement-art",
+      runnerLabel: "美术机 (192.168.8.92)",
+      model: "swe-2-1-medium",
+      startedAt: "2026-12-18T09:02:56.000Z",
+      threadUrl: "http://127.0.0.1:3873/threads/env/t-1",
+    });
+    expect(running).toContain(T3_RUN_STATUS_MARKER);
+    expect(running).toContain("T3 Code 执行中");
+    expect(running).toContain("美术机 (192.168.8.92)");
+    expect(running).toContain("[查看会话日志](http://127.0.0.1:3873/threads/env/t-1)");
+
+    const completed = buildLinearRunStatusComment({
+      status: "completed",
+      ruleId: "delegate-implement",
+      runnerLabel: "本机 (mac-dev)",
+      model: "swe-2-1-medium",
+      startedAt: "2026-12-18T09:00:00.000Z",
+      finishedAt: "2026-12-18T09:42:00.000Z",
+      durationSeconds: 2520,
+    });
+    expect(completed).toContain("T3 Code 已完成");
+    expect(completed).toContain("耗时：`42m`");
+
+    const failed = buildLinearRunStatusComment({
+      status: "failed",
+      ruleId: "delegate-implement",
+      runnerLabel: "本机 (mac-dev)",
+      startedAt: "2026-12-18T09:00:00.000Z",
+      finishedAt: "2026-12-18T09:10:05.000Z",
+      durationSeconds: 605,
+      summary: "Timed out after 600s",
+    });
+    expect(failed).toContain("T3 Code 执行失败");
+    expect(failed).toContain("原因：Timed out after 600s");
   });
 });

@@ -69,7 +69,11 @@ interface RawIssueNode {
     }>;
   } | null;
   readonly comments?: {
-    readonly nodes: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>;
+    readonly nodes: ReadonlyArray<{
+      readonly id: string;
+      readonly body: string;
+      readonly createdAt: string;
+    }>;
   } | null;
 }
 
@@ -93,7 +97,11 @@ const toNormalizedIssue = (raw: RawIssueNode): NormalizedIssue => ({
 
 export interface LinearIssueWithComments {
   readonly issue: NormalizedIssue;
-  readonly comments: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>;
+  readonly comments: ReadonlyArray<{
+    readonly id: string;
+    readonly body: string;
+    readonly createdAt: string;
+  }>;
   readonly children?: ReadonlyArray<{
     readonly identifier: string;
     readonly title: string;
@@ -162,8 +170,9 @@ export const fetchLinearIssue = async (
               }
             }
           }
-          comments(first: 10) {
+          comments(first: 20) {
             nodes {
+              id
               body
               createdAt
             }
@@ -358,6 +367,43 @@ export const commentOnLinearIssue = async (
     { issueId: info.issue.id, body },
   );
   return true;
+};
+
+export const upsertLinearStatusComment = async (
+  authHeader: string,
+  issueRef: string,
+  marker: string,
+  body: string,
+): Promise<"created" | "updated" | "skipped"> => {
+  const info = await fetchLinearIssue(authHeader, issueRef);
+  if (!info || info.archived) return "skipped";
+  const existing = info.comments.find((c) => c.body.includes(marker));
+  if (existing?.id) {
+    await graphql(
+      authHeader,
+      `
+        mutation UpdateComment($id: String!, $body: String!) {
+          commentUpdate(id: $id, input: { body: $body }) {
+            success
+          }
+        }
+      `,
+      { id: existing.id, body },
+    );
+    return "updated";
+  }
+  await graphql(
+    authHeader,
+    `
+      mutation CreateComment($issueId: String!, $body: String!) {
+        commentCreate(input: { issueId: $issueId, body: $body }) {
+          success
+        }
+      }
+    `,
+    { issueId: info.issue.id, body },
+  );
+  return "created";
 };
 
 export const moveUnblockedDownstreamToTodo = async (
