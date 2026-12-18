@@ -1801,7 +1801,7 @@ export const ensureGitLabParentIntegrationMr = async (
 };
 
 export const WATCHDOG_HEARTBEAT_HOURS = [9, 14, 19, 23] as const;
-export const WATCHDOG_INTERVAL_MS = 30 * 60 * 1000;
+export const WATCHDOG_INTERVAL_MS = 15 * 60 * 1000;
 const WATCHDOG_GHOST_RUNNING_MS = 30 * 60 * 1000;
 const WATCHDOG_STALE_TODO_MS = 30 * 60 * 1000;
 const WATCHDOG_STALLED_PROGRESS_MS = 2 * 60 * 60 * 1000;
