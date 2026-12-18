@@ -270,7 +270,7 @@ export const loadReposConfigFromDisk = (paths: RuleStorePaths): ReceiverReposCon
 };
 
 export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
-  const fromFile: ReceiverSecrets = NodeFS.existsSync(paths.secretsFile)
+  const fromJsonFile: ReceiverSecrets = NodeFS.existsSync(paths.secretsFile)
     ? (() => {
         try {
           return JSON.parse(NodeFS.readFileSync(paths.secretsFile, "utf8")) as ReceiverSecrets;
@@ -279,6 +279,18 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
         }
       })()
     : {};
+  const yamlSecretsPath = NodePath.join(paths.automationsDir, "secrets.yaml");
+  const fromYamlFile: ReceiverSecrets = NodeFS.existsSync(yamlSecretsPath)
+    ? (() => {
+        try {
+          const parsed = YAML.parse(NodeFS.readFileSync(yamlSecretsPath, "utf8"));
+          return parsed && typeof parsed === "object" ? (parsed as ReceiverSecrets) : {};
+        } catch {
+          return {};
+        }
+      })()
+    : {};
+  const fromFile: ReceiverSecrets = { ...fromJsonFile, ...fromYamlFile };
 
   const legacyTokenPath = "/Users/wjai/.config/devin-local-receiver/preflight-token";
   const legacyToken = NodeFS.existsSync(legacyTokenPath)
@@ -291,6 +303,9 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
 
   const linearApiKey = process.env.LINEAR_API_KEY ?? fromFile.linear_api_key;
   const linearWebhookSecret = process.env.LINEAR_WEBHOOK_SECRET ?? fromFile.linear_webhook_secret;
+  const linearAgentToken = process.env.LINEAR_AGENT_TOKEN ?? fromFile.linear_agent_token;
+  const linearAgentWebhookSecret =
+    process.env.LINEAR_AGENT_WEBHOOK_SECRET ?? fromFile.linear_agent_webhook_secret;
   const gitlabWebhookToken = process.env.GITLAB_WEBHOOK_TOKEN ?? fromFile.gitlab_webhook_token;
   const receiverToken = process.env.DEVIN_RECEIVER_TOKEN ?? fromFile.receiver_token ?? legacyToken;
   const dingtalkWebhookUrl = process.env.DINGTALK_WEBHOOK_URL ?? fromFile.dingtalk_webhook_url;
@@ -324,6 +339,10 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
   return {
     ...(linearApiKey !== undefined ? { linear_api_key: linearApiKey } : {}),
     ...(linearWebhookSecret !== undefined ? { linear_webhook_secret: linearWebhookSecret } : {}),
+    ...(linearAgentToken !== undefined ? { linear_agent_token: linearAgentToken } : {}),
+    ...(linearAgentWebhookSecret !== undefined
+      ? { linear_agent_webhook_secret: linearAgentWebhookSecret }
+      : {}),
     ...(gitlabWebhookToken !== undefined ? { gitlab_webhook_token: gitlabWebhookToken } : {}),
     ...(receiverToken !== undefined ? { receiver_token: receiverToken } : {}),
     ...(dingtalkWebhookUrl !== undefined ? { dingtalk_webhook_url: dingtalkWebhookUrl } : {}),
