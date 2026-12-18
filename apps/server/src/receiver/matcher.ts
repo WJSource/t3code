@@ -240,6 +240,68 @@ export const normalizeLinearWebhook = (
     ];
   }
 
+  if (type === "AgentSessionEvent") {
+    const sessionObj = (body.agentSession ?? body.data ?? {}) as Record<string, unknown>;
+    const sessionId = String(sessionObj.id ?? "");
+    const issueObj = (sessionObj.issue ?? {}) as Record<string, unknown>;
+    const issueId = String(issueObj.id ?? sessionObj.issueId ?? "");
+    const issueIdentifier = String(issueObj.identifier ?? issueId);
+    const issueState = (issueObj.state ?? {}) as Record<string, unknown>;
+    const issueTeam = (issueObj.team ?? {}) as Record<string, unknown>;
+    const status = typeof sessionObj.status === "string" ? sessionObj.status : undefined;
+    const delegateId =
+      typeof sessionObj.appUserId === "string"
+        ? sessionObj.appUserId
+        : typeof sessionObj.delegateId === "string"
+          ? sessionObj.delegateId
+          : undefined;
+    const activityObj = (body.agentActivity ?? {}) as Record<string, unknown>;
+    const contentObj = (activityObj.content ?? {}) as Record<string, unknown>;
+    const promptBody =
+      typeof contentObj.body === "string"
+        ? contentObj.body
+        : typeof body.promptContext === "string"
+          ? body.promptContext
+          : undefined;
+    const issue: NormalizedIssue | undefined =
+      issueId || issueIdentifier
+        ? {
+            id: issueId || issueIdentifier,
+            identifier: issueIdentifier || issueId,
+            title: String(issueObj.title ?? ""),
+            description: String(issueObj.description ?? ""),
+            url: String(
+              issueObj.url ??
+                (issueIdentifier ? `https://linear.app/issue/${issueIdentifier}` : ""),
+            ),
+            teamKey: String(issueTeam.key ?? issueIdentifier.split("-")[0] ?? ""),
+            stateName: String(issueState.name ?? ""),
+            stateType: String(issueState.type ?? ""),
+            labels: extractLabels(issueObj.labels),
+            ...(delegateId !== undefined ? { delegateId } : {}),
+          }
+        : undefined;
+    const baseKey =
+      deliveryId ||
+      `${sessionId || issueIdentifier}:${action}:${String(body.webhookTimestamp ?? nowMs)}`;
+    return [
+      {
+        source: "linear",
+        eventType: `agent_session_${action || "event"}`,
+        idempotencyKey: `linear:agent_session:${baseKey}`,
+        ...(issue !== undefined ? { issue } : {}),
+        agentSession: {
+          id: sessionId || baseKey,
+          action: action || "event",
+          ...(status !== undefined ? { status } : {}),
+          ...(delegateId !== undefined ? { delegateId } : {}),
+          ...(promptBody !== undefined ? { promptBody } : {}),
+        },
+        rawPayload: body,
+      },
+    ];
+  }
+
   if (type && type !== "Issue") return [];
 
   const data = (body.data ?? body.issue ?? {}) as Record<string, unknown>;
@@ -268,6 +330,7 @@ export const normalizeLinearWebhook = (
     stateType: String(stateObj.type ?? ""),
     labels,
     ...(typeof data.parentId === "string" ? { parentId: data.parentId } : {}),
+    ...(typeof data.delegateId === "string" ? { delegateId: data.delegateId } : {}),
   };
 
   const events: Array<NormalizedEvent> = [];
@@ -337,6 +400,16 @@ export const normalizeLinearWebhook = (
     }
   }
 
+  if (action === "update" && "delegateId" in updatedFrom) {
+    events.push({
+      source: "linear",
+      eventType: "delegate_changed",
+      idempotencyKey: `linear:delegate:${baseKey}:${baseIssue.delegateId ?? "none"}`,
+      issue: baseIssue,
+      rawPayload: body,
+    });
+  }
+
   // Fallback if caller sent a synthetic event_type (e.g. from Cloudflare Worker router).
   if (events.length === 0 && typeof body.event_type === "string") {
     const syntheticType = body.event_type.replace(/^linear:/, "");
@@ -397,6 +470,8 @@ export const normalizeGitLabWebhook = (
     objectKind === "note" && typeof objectAttributes.note === "string"
       ? objectAttributes.note
       : undefined;
+  const reviewReadyMatch = noteBody?.trim().match(/^review-ready\s+([0-9a-f]{40})$/i);
+  const reviewReadySha = reviewReadyMatch?.[1]?.toLowerCase();
 
   const textCandidates = [
     JSON.stringify(objectAttributes),
@@ -431,6 +506,7 @@ export const normalizeGitLabWebhook = (
       ...(pipelineStatus !== undefined ? { pipelineStatus } : {}),
       ...(mrIid !== undefined ? { mrIid } : {}),
       ...(noteBody !== undefined ? { noteBody } : {}),
+      ...(reviewReadySha !== undefined ? { reviewReadySha } : {}),
       ...(issueKey !== undefined ? { issueKey } : {}),
     },
   };

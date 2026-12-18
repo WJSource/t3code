@@ -38,6 +38,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { resolveHeadlessConnectionString } from "../startupAccess.ts";
 import {
   commentOnLinearIssue,
+  emitLinearAgentActivity,
   fetchLinearIssue,
   hasBlockedGitPermissionIssues,
   isParentReadyForAcceptance,
@@ -47,6 +48,8 @@ import {
   updateLinearIssueStateAndLabels,
   upsertLinearStatusComment,
 } from "./linearClient.ts";
+import type { HandoffStage } from "./handoffContract.ts";
+import { HandoffStateMachineEngine } from "./handoffEngine.ts";
 import {
   matchRule,
   normalizeGitLabWebhook,
@@ -234,6 +237,16 @@ export class ReceiverService extends Context.Service<
       headers: Readonly<Record<string, string | undefined>>,
       isLoopback: boolean,
     ) => Effect.Effect<ReceiverDispatchResponse>;
+    readonly handleHandoffSubmit: (
+      rawBody: string,
+      headers: Readonly<Record<string, string | undefined>>,
+      isLoopback: boolean,
+    ) => Effect.Effect<ReceiverDispatchResponse>;
+    readonly handleConfirmSplit: (
+      rawBody: string,
+      headers: Readonly<Record<string, string | undefined>>,
+      isLoopback: boolean,
+    ) => Effect.Effect<ReceiverDispatchResponse>;
     readonly reconcileLinearOnce: () => Effect.Effect<{
       readonly scanned: number;
       readonly dispatched: number;
@@ -308,6 +321,9 @@ const make = Effect.gen(function* () {
 
   const storePaths = resolveRuleStorePaths(config.baseDir);
   ensureRuleStoreDirs(storePaths);
+  const handoffEngine = new HandoffStateMachineEngine({
+    automationsDir: storePaths.automationsDir,
+  });
 
   const maxConcurrency = resolveMaxConcurrency();
   const reconcilerDisabled = isReconcilerDisabled();
@@ -555,7 +571,29 @@ const make = Effect.gen(function* () {
     const linearAuth = params.event.linearAuth ?? secrets.linear_api_key;
     if (!linearAuth) return;
 
-    if (params.syncLabels !== false) {
+    if (params.event.agentSession?.id) {
+      const activityType =
+        params.status === "running"
+          ? "action"
+          : params.status === "completed"
+            ? "response"
+            : "error";
+      const activityBody =
+        params.status === "running"
+          ? `本地执行中 (${params.runnerLabel}${params.model ? ` · ${params.model}` : ""})`
+          : (params.summary ?? `本地执行状态：${params.status}`);
+      yield* Effect.tryPromise({
+        try: () =>
+          emitLinearAgentActivity(linearAuth, {
+            agentSessionId: params.event.agentSession!.id,
+            type: activityType,
+            body: activityBody,
+          }),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.ignore);
+    }
+
+    if (params.syncLabels !== false && !params.event.agentSession?.id) {
       const labelDelta =
         params.status === "running"
           ? { add: ["!running"], remove: ["!finished"] }
@@ -1319,6 +1357,44 @@ const make = Effect.gen(function* () {
         threadId: launched.threadId,
       });
 
+      const ruleStageMap: Readonly<Record<string, HandoffStage>> = {
+        "delegate-plan": "!plan",
+        "delegate-implement": "!implement",
+        "delegate-implement-art": "!implement",
+        "local-review": "!review",
+        "delegate-triage": "!triage",
+        "parent-acceptance": "!accept",
+      };
+      const expectedStage = ruleStageMap[rule.id];
+      if (!earlyHandedOff && expectedStage && event.issue) {
+        const fallbackSecrets = loadSecretsFromDisk(storePaths);
+        const fallbackAuth = event.linearAuth ?? fallbackSecrets.linear_api_key;
+        if (fallbackAuth) {
+          const fallbackRes = yield* Effect.tryPromise({
+            try: () =>
+              handoffEngine.handleRunExitFallback({
+                issueKey: event.issue!.identifier,
+                stage: expectedStage,
+                sessionId: launched.threadId,
+                runStartedAtMs: Date.parse(startedAt),
+                linearAuth: fallbackAuth,
+                ...(fallbackSecrets.gitlab_token
+                  ? { gitlabToken: fallbackSecrets.gitlab_token }
+                  : {}),
+                ...(fallbackSecrets.dingtalk_webhook_url
+                  ? { dingtalkWebhookUrl: fallbackSecrets.dingtalk_webhook_url }
+                  : {}),
+                reposConfig: loadReposConfigFromDisk(storePaths),
+              }),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }).pipe(Effect.orElseSucceed(() => null));
+          if (fallbackRes?.ok) {
+            succeeded = true;
+            recoveredAfterTimeout = true;
+          }
+        }
+      }
+
       if (succeeded) {
         clearRuleFailure(rule.id, issueKey);
         if (action.auto_archive_thread) {
@@ -1428,6 +1504,24 @@ const make = Effect.gen(function* () {
     const rules = loadRulesFromDisk(storePaths);
     const records: Array<ReceiverRunRecord> = [];
     for (const event of events) {
+      const secrets = loadSecretsFromDisk(storePaths);
+      const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+      if (linearAuth) {
+        yield* Effect.tryPromise({
+          try: () =>
+            handoffEngine.handleAsyncEvent({
+              event,
+              linearAuth,
+              ...(secrets.gitlab_token ? { gitlabToken: secrets.gitlab_token } : {}),
+              ...(secrets.dingtalk_webhook_url
+                ? { dingtalkWebhookUrl: secrets.dingtalk_webhook_url }
+                : {}),
+              reposConfig: loadReposConfigFromDisk(storePaths),
+            }),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(Effect.ignore);
+      }
+
       if (shouldReleaseRemoteLeasesOnEvent(event)) {
         releaseLeasesForIssue(storePaths, event.issue!.identifier, now, { onlyKind: "remote" });
       }
@@ -1764,6 +1858,88 @@ const make = Effect.gen(function* () {
         }
         const runs = yield* dispatchEvents([event]);
         return { status: 202, body: { ok: true, dispatched: runs.length, runs } };
+      },
+    ),
+
+    handleHandoffSubmit: Effect.fn("ReceiverService.handleHandoffSubmit")(
+      function* (rawBody, headers, isLoopback) {
+        const secrets = loadSecretsFromDisk(storePaths);
+        const auth = headers.authorization ?? "";
+        if (!isLoopback && secrets.receiver_token && auth !== `Bearer ${secrets.receiver_token}`) {
+          return { status: 401, body: { error: "unauthorized" } };
+        }
+        const bodyOpt = yield* decodeJsonRecord(rawBody);
+        if (Option.isNone(bodyOpt)) {
+          return { status: 400, body: { error: "invalid_json" } };
+        }
+        const linearAuth = String(
+          headers["x-linear-authorization"] ?? secrets.linear_api_key ?? "",
+        ).trim();
+        if (!linearAuth) {
+          return { status: 500, body: { error: "missing_linear_api_key" } };
+        }
+        const result = yield* Effect.tryPromise({
+          try: () =>
+            handoffEngine.submitHandoff({
+              rawHandoff: bodyOpt.value,
+              linearAuth,
+              ...(secrets.gitlab_token ? { gitlabToken: secrets.gitlab_token } : {}),
+              ...(secrets.dingtalk_webhook_url
+                ? { dingtalkWebhookUrl: secrets.dingtalk_webhook_url }
+                : {}),
+              reposConfig: loadReposConfigFromDisk(storePaths),
+              writeComment: true,
+            }),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(
+          Effect.catch((err) =>
+            Effect.succeed({
+              ok: false,
+              status: 500,
+              action: "engine_error",
+              summary: String(err.cause),
+            }),
+          ),
+        );
+        return { status: result.status, body: result as unknown as Record<string, unknown> };
+      },
+    ),
+
+    handleConfirmSplit: Effect.fn("ReceiverService.handleConfirmSplit")(
+      function* (rawBody, headers, isLoopback) {
+        const secrets = loadSecretsFromDisk(storePaths);
+        const auth = headers.authorization ?? "";
+        if (!isLoopback && secrets.receiver_token && auth !== `Bearer ${secrets.receiver_token}`) {
+          return { status: 401, body: { error: "unauthorized" } };
+        }
+        const bodyOpt = yield* decodeJsonRecord(rawBody);
+        if (Option.isNone(bodyOpt)) {
+          return { status: 400, body: { error: "invalid_json" } };
+        }
+        const issueKey = String(bodyOpt.value.issue_key ?? bodyOpt.value.issueKey ?? "").trim();
+        if (!issueKey) {
+          return { status: 400, body: { error: "issue_key_required" } };
+        }
+        const linearAuth = String(
+          headers["x-linear-authorization"] ?? secrets.linear_api_key ?? "",
+        ).trim();
+        if (!linearAuth) {
+          return { status: 500, body: { error: "missing_linear_api_key" } };
+        }
+        const result = yield* Effect.tryPromise({
+          try: () => handoffEngine.confirmSplit({ issueKey, linearAuth }),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(
+          Effect.catch((err) =>
+            Effect.succeed({
+              ok: false,
+              status: 500,
+              action: "engine_error",
+              summary: String(err.cause),
+            }),
+          ),
+        );
+        return { status: result.status, body: result as unknown as Record<string, unknown> };
       },
     ),
 

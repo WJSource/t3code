@@ -95,6 +95,40 @@ export const layer = Layer.mergeAll(
   HttpRouter.add("OPTIONS", "/v1/automations/:id", optionsOk),
   HttpRouter.add("OPTIONS", "/v1/automations/:id/run", optionsOk),
   HttpRouter.add("OPTIONS", "/v1/automations/reconcile", optionsOk),
+  HttpRouter.add("OPTIONS", "/v1/handoff/submit", optionsOk),
+  HttpRouter.add("OPTIONS", "/v1/handoff/confirm-split", optionsOk),
+
+  HttpRouter.add(
+    "POST",
+    "/v1/handoff/submit",
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const receiver = yield* ReceiverService.ReceiverService;
+      const rawBody = yield* request.text;
+      const res = yield* receiver.handleHandoffSubmit(
+        rawBody,
+        readHeaders(request),
+        isLoopbackRequest(request),
+      );
+      return jsonResponse(res.status, res.body);
+    }),
+  ),
+
+  HttpRouter.add(
+    "POST",
+    "/v1/handoff/confirm-split",
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const receiver = yield* ReceiverService.ReceiverService;
+      const rawBody = yield* request.text;
+      const res = yield* receiver.handleConfirmSplit(
+        rawBody,
+        readHeaders(request),
+        isLoopbackRequest(request),
+      );
+      return jsonResponse(res.status, res.body);
+    }),
+  ),
 
   HttpRouter.add(
     "GET",

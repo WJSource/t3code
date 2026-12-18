@@ -131,6 +131,10 @@ export interface NormalizedIssue {
   readonly parentIdentifier?: string;
   readonly projectId?: string;
   readonly projectName?: string;
+  readonly projectMilestoneId?: string;
+  readonly delegateId?: string;
+  readonly delegateName?: string;
+  readonly priority?: number;
   readonly updatedAt?: string;
 }
 
@@ -142,12 +146,21 @@ export interface NormalizedComment {
   readonly issueId?: string;
 }
 
+export interface NormalizedAgentSession {
+  readonly id: string;
+  readonly action: string;
+  readonly status?: string;
+  readonly delegateId?: string;
+  readonly promptBody?: string;
+}
+
 export interface NormalizedEvent {
   readonly source: ReceiverTriggerSource;
   readonly eventType: string;
   readonly idempotencyKey: string;
   readonly issue?: NormalizedIssue;
   readonly comment?: NormalizedComment;
+  readonly agentSession?: NormalizedAgentSession;
   readonly legacyTaskKey?: string;
   readonly linearAuth?: string;
   readonly sourceThreadId?: string;
@@ -162,6 +175,7 @@ export interface NormalizedEvent {
     readonly pipelineStatus?: string;
     readonly mrIid?: number;
     readonly noteBody?: string;
+    readonly reviewReadySha?: string;
     readonly issueKey?: string;
   };
 }

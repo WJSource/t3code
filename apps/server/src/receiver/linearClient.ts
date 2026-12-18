@@ -60,6 +60,9 @@ interface RawIssueNode {
   } | null;
   readonly parent?: { readonly id: string; readonly identifier?: string | null } | null;
   readonly project?: { readonly id: string; readonly name?: string | null } | null;
+  readonly projectMilestone?: { readonly id: string } | null;
+  readonly delegate?: { readonly id: string; readonly name?: string | null } | null;
+  readonly priority?: number | null;
   readonly children?: {
     readonly nodes: ReadonlyArray<{
       readonly identifier: string;
@@ -92,6 +95,12 @@ const toNormalizedIssue = (raw: RawIssueNode): NormalizedIssue => ({
   ...(raw.parent?.identifier ? { parentIdentifier: raw.parent.identifier } : {}),
   ...(raw.project?.id !== undefined ? { projectId: raw.project.id } : {}),
   ...(raw.project?.name ? { projectName: raw.project.name } : {}),
+  ...(raw.projectMilestone?.id !== undefined
+    ? { projectMilestoneId: raw.projectMilestone.id }
+    : {}),
+  ...(raw.delegate?.id !== undefined ? { delegateId: raw.delegate.id } : {}),
+  ...(raw.delegate?.name ? { delegateName: raw.delegate.name } : {}),
+  ...(typeof raw.priority === "number" ? { priority: raw.priority } : {}),
   ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
 });
 
@@ -159,6 +168,14 @@ export const fetchLinearIssue = async (
             id
             name
           }
+          projectMilestone {
+            id
+          }
+          delegate {
+            id
+            name
+          }
+          priority
           children(first: 30) {
             nodes {
               identifier
@@ -302,6 +319,7 @@ export const updateLinearIssueStateAndLabels = async (
     readonly stateName?: string;
     readonly addLabels?: ReadonlyArray<string>;
     readonly removeLabels?: ReadonlyArray<string>;
+    readonly delegateId?: string | null;
   },
 ): Promise<boolean> => {
   const info = await fetchLinearIssue(authHeader, issueRef);
@@ -332,6 +350,11 @@ export const updateLinearIssueStateAndLabels = async (
       }
     }
     input.labelIds = [...nextIds];
+  }
+  if (ops.delegateId !== undefined) {
+    if (ops.delegateId !== (info.issue.delegateId ?? null)) {
+      input.delegateId = ops.delegateId;
+    }
   }
   if (Object.keys(input).length === 0) return true;
   await graphql(
@@ -822,6 +845,10 @@ export const createLinearIssue = async (
     readonly teamId: string;
     readonly projectId?: string;
     readonly projectMilestoneId?: string;
+    readonly parentId?: string;
+    readonly priority?: number;
+    readonly delegateId?: string;
+    readonly assigneeId?: string;
     readonly title: string;
     readonly description: string;
     readonly stateName: string;
@@ -841,6 +868,10 @@ export const createLinearIssue = async (
     description: params.description,
     ...(params.projectId ? { projectId: params.projectId } : {}),
     ...(params.projectMilestoneId ? { projectMilestoneId: params.projectMilestoneId } : {}),
+    ...(params.parentId ? { parentId: params.parentId } : {}),
+    ...(typeof params.priority === "number" ? { priority: params.priority } : {}),
+    ...(params.delegateId ? { delegateId: params.delegateId } : {}),
+    ...(params.assigneeId ? { assigneeId: params.assigneeId } : {}),
     ...(stateId ? { stateId } : {}),
     ...(labelIds.length > 0 ? { labelIds } : {}),
   };
@@ -871,4 +902,70 @@ export const createLinearIssue = async (
   );
   if (!data.issueCreate.success || !data.issueCreate.issue) return null;
   return data.issueCreate.issue;
+};
+
+export const createLinearIssueRelation = async (
+  authHeader: string,
+  params: {
+    readonly issueId: string;
+    readonly relatedIssueId: string;
+    readonly type: "blocks" | "related" | "duplicate";
+  },
+): Promise<boolean> => {
+  const data = await graphql<{
+    readonly issueRelationCreate: { readonly success: boolean };
+  }>(
+    authHeader,
+    `
+      mutation CreateIssueRelation($input: IssueRelationCreateInput!) {
+        issueRelationCreate(input: $input) {
+          success
+        }
+      }
+    `,
+    {
+      input: {
+        issueId: params.issueId,
+        relatedIssueId: params.relatedIssueId,
+        type: params.type,
+      },
+    },
+  );
+  return data.issueRelationCreate.success;
+};
+
+export const emitLinearAgentActivity = async (
+  authHeader: string,
+  params: {
+    readonly agentSessionId: string;
+    readonly type: "thought" | "action" | "response" | "error";
+    readonly body: string;
+  },
+): Promise<boolean> => {
+  try {
+    const data = await graphql<{
+      readonly agentActivityCreate: { readonly success: boolean };
+    }>(
+      authHeader,
+      `
+        mutation EmitAgentActivity($input: AgentActivityCreateInput!) {
+          agentActivityCreate(input: $input) {
+            success
+          }
+        }
+      `,
+      {
+        input: {
+          agentSessionId: params.agentSessionId,
+          content: {
+            type: params.type,
+            body: params.body,
+          },
+        },
+      },
+    );
+    return data.agentActivityCreate.success;
+  } catch {
+    return false;
+  }
 };
