@@ -6,6 +6,12 @@ import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 
 import {
+  formatSlackAgentReply,
+  isAllowedSlackAgentEvent,
+  parseAllowedSlackUsers,
+  stripSlackBotMention,
+} from "./SlackAgentBridge.ts";
+import {
   matchRule,
   normalizeGitLabWebhook,
   normalizeLinearWebhook,
@@ -778,5 +784,57 @@ action:
     expect(mail.body).toContain("created-by: dot");
     expect(mail.body).toContain("[dot:notify-human]");
     expect(mail.body).toContain("缺少 M2 数值上限");
+  });
+
+  it("filters Slack agent mentions by user allowlist and formats SWE 2.1 replies", () => {
+    const allowed = parseAllowedSlackUsers("U0C5DMDTQG5");
+    expect(stripSlackBotMention("<@U0CTD1M277H> 查一下 three-wave-td 最近提交")).toBe(
+      "查一下 three-wave-td 最近提交",
+    );
+    expect(
+      isAllowedSlackAgentEvent(
+        {
+          type: "app_mention",
+          user: "U0C5DMDTQG5",
+          text: "<@U0CTD1M277H> 查一下日志",
+          channel: "C123",
+          ts: "1700000000.000100",
+        },
+        allowed,
+      ),
+    ).toBe(true);
+    expect(
+      isAllowedSlackAgentEvent(
+        {
+          type: "app_mention",
+          bot_id: "B999",
+          user: "U0C5DMDTQG5",
+          text: "<@U0CTD1M277H> bot loop",
+          channel: "C123",
+          ts: "1700000000.000101",
+        },
+        allowed,
+      ),
+    ).toBe(false);
+    expect(
+      isAllowedSlackAgentEvent(
+        {
+          type: "app_mention",
+          user: "UOTHER",
+          text: "<@U0CTD1M277H> hi",
+          channel: "C123",
+          ts: "1700000000.000102",
+        },
+        allowed,
+      ),
+    ).toBe(false);
+
+    const formatted = formatSlackAgentReply({
+      replyText: "**已完成**，详见 [MR !12](http://192.168.0.11/mr/12)",
+      threadUrl: "http://127.0.0.1:3873/threads/env/t1",
+    });
+    expect(formatted).toContain("*已完成*");
+    expect(formatted).toContain("<http://192.168.0.11/mr/12|MR !12>");
+    expect(formatted).toContain("<http://127.0.0.1:3873/threads/env/t1|在 T3 Code 查看完整会话>");
   });
 });

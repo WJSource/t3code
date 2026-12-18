@@ -82,6 +82,7 @@ import {
   parentIntegrationBranchName,
   runAssetGuardSync,
 } from "./scriptActions.ts";
+import { resolveSlackBridgeConfig, runSlackAgentBridgeLoop } from "./SlackAgentBridge.ts";
 import {
   isDisallowedProvider,
   type NormalizedEvent,
@@ -1263,6 +1264,7 @@ const make = Effect.gen(function* () {
     health: Effect.fn("ReceiverService.health")(() =>
       Effect.sync(() => {
         const rules = loadRulesFromDisk(storePaths);
+        const secrets = loadSecretsFromDisk(storePaths);
         return {
           ok: true,
           version: "t3code-receiver-v1",
@@ -1271,6 +1273,7 @@ const make = Effect.gen(function* () {
           running: runningCount,
           max_concurrency: maxConcurrency,
           reconciler_enabled: !reconcilerDisabled,
+          slack_agent_enabled: resolveSlackBridgeConfig(secrets, storePaths) !== null,
           automations_dir: storePaths.automationsDir,
         };
       }),
@@ -1477,6 +1480,34 @@ const make = Effect.gen(function* () {
           Effect.logWarning("Receiver background reconcile tick failed", { cause }),
         ),
         Effect.repeat(Schedule.spaced(RECONCILE_INTERVAL)),
+        Effect.forkIn(scope),
+        Effect.asVoid,
+      );
+
+      yield* runSlackAgentBridgeLoop({
+        storePaths,
+        scope,
+        launches,
+        threads,
+        orchestrator,
+        resolveOrBootstrapProject: (workspaceRoot, title) =>
+          resolveOrBootstrapProject(workspaceRoot, title).pipe(
+            Effect.mapError((cause) => new ReceiverOperationError({ cause })),
+          ),
+        getThreadUrl: (threadId) =>
+          resolveThreadUrlForEvent(
+            {
+              source: "schedule",
+              eventType: "slack_agent",
+              idempotencyKey: threadId,
+              rawPayload: {},
+            },
+            threadId,
+          ),
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("SlackAgentBridge background loop stopped", { cause }),
+        ),
         Effect.forkIn(scope),
         Effect.asVoid,
       );

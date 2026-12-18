@@ -25,6 +25,11 @@ export interface ReceiverSecrets {
   readonly receiver_token?: string;
   readonly dingtalk_webhook_url?: string;
   readonly slack_webhook_url?: string;
+  readonly slack_app_token?: string;
+  readonly slack_bot_token?: string;
+  readonly slack_allowed_users?: string;
+  readonly slack_agent_model?: string;
+  readonly slack_agent_cwd?: string;
   readonly gitlab_token?: string;
   readonly dotmail_to?: string;
   readonly dotmail_webhook_url?: string;
@@ -202,6 +207,11 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
   const receiverToken = process.env.DEVIN_RECEIVER_TOKEN ?? fromFile.receiver_token ?? legacyToken;
   const dingtalkWebhookUrl = process.env.DINGTALK_WEBHOOK_URL ?? fromFile.dingtalk_webhook_url;
   const slackWebhookUrl = process.env.SLACK_WEBHOOK_URL ?? fromFile.slack_webhook_url;
+  const slackAppToken = process.env.SLACK_APP_TOKEN ?? fromFile.slack_app_token;
+  const slackBotToken = process.env.SLACK_BOT_TOKEN ?? fromFile.slack_bot_token;
+  const slackAllowedUsers = process.env.SLACK_ALLOWED_USERS ?? fromFile.slack_allowed_users;
+  const slackAgentModel = process.env.SLACK_AGENT_MODEL ?? fromFile.slack_agent_model;
+  const slackAgentCwd = process.env.SLACK_AGENT_CWD ?? fromFile.slack_agent_cwd;
   const gitlabToken = process.env.GITLAB_TOKEN ?? fromFile.gitlab_token ?? legacyGitlabToken;
   const dotmailTo = process.env.DOTMAIL_TO ?? fromFile.dotmail_to;
   const dotmailWebhookUrl = process.env.DOTMAIL_WEBHOOK_URL ?? fromFile.dotmail_webhook_url;
@@ -229,6 +239,11 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
     ...(receiverToken !== undefined ? { receiver_token: receiverToken } : {}),
     ...(dingtalkWebhookUrl !== undefined ? { dingtalk_webhook_url: dingtalkWebhookUrl } : {}),
     ...(slackWebhookUrl !== undefined ? { slack_webhook_url: slackWebhookUrl } : {}),
+    ...(slackAppToken !== undefined ? { slack_app_token: slackAppToken } : {}),
+    ...(slackBotToken !== undefined ? { slack_bot_token: slackBotToken } : {}),
+    ...(slackAllowedUsers !== undefined ? { slack_allowed_users: slackAllowedUsers } : {}),
+    ...(slackAgentModel !== undefined ? { slack_agent_model: slackAgentModel } : {}),
+    ...(slackAgentCwd !== undefined ? { slack_agent_cwd: slackAgentCwd } : {}),
     ...(gitlabToken !== undefined ? { gitlab_token: gitlabToken } : {}),
     ...(dotmailTo !== undefined ? { dotmail_to: dotmailTo } : {}),
     ...(dotmailWebhookUrl !== undefined ? { dotmail_webhook_url: dotmailWebhookUrl } : {}),
