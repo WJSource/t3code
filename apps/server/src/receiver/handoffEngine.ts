@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as YAML from "yaml";
 import {
   DELIVER_STAGE_ALL_LABELS,
+  PARENT_ONLY_DELIVER_TYPES,
   extractHandoffFromComment,
   renderHandoffCommentMarkdown,
   validateAutodevHandoff,
@@ -17,8 +18,11 @@ import {
   createLinearIssue,
   createLinearIssueRelation,
   fetchLinearIssue,
+  fetchUnfinishedBlockerIds,
   isParentReadyForAcceptance,
   moveUnblockedDownstreamToTodo,
+  replenishTodoWatermark,
+  unlockDownstreamParentsForPrePlan,
   updateLinearIssueStateAndLabels,
   type LinearIssueWithComments,
 } from "./linearClient.ts";
@@ -26,6 +30,19 @@ import { requiresManualAcceptance, runReviewAutoMerge } from "./scriptActions.ts
 import type { NormalizedEvent, ReceiverReposConfig } from "./types.ts";
 
 export const MAX_REWORK_BEFORE_CIRCUIT_BREAK = 3;
+export const DEFAULT_TODO_WATERMARK = 8;
+
+export const resolveInitialStageForDeliverType = (deliverType: string): HandoffStage => {
+  if (PARENT_ONLY_DELIVER_TYPES.has(deliverType)) return "!plan";
+  if (deliverType === "!bug-fix") return "!triage";
+  return "!implement";
+};
+
+export const resolveInitialStageFromLabels = (labels: ReadonlyArray<string>): HandoffStage => {
+  if (labels.some((l) => PARENT_ONLY_DELIVER_TYPES.has(l))) return "!plan";
+  if (labels.includes("!bug-fix")) return "!triage";
+  return "!implement";
+};
 
 export interface ProcessedHandoffEntry {
   readonly handoffId: string;
@@ -93,7 +110,10 @@ export interface HandoffEngineDeps {
   readonly commentIssue: typeof commentOnLinearIssue;
   readonly createIssue: typeof createLinearIssue;
   readonly createRelation: typeof createLinearIssueRelation;
+  readonly fetchUnfinishedBlockerIds: typeof fetchUnfinishedBlockerIds;
   readonly moveUnblockedDownstream: typeof moveUnblockedDownstreamToTodo;
+  readonly unlockDownstreamForPrePlan: typeof unlockDownstreamParentsForPrePlan;
+  readonly replenishTodoWatermark: typeof replenishTodoWatermark;
   readonly checkParentReadyForAcceptance: typeof isParentReadyForAcceptance;
   readonly runReviewMerge: typeof runReviewAutoMerge;
   readonly notifyDingTalk: (webhookUrl: string, title: string, markdown: string) => Promise<void>;
@@ -121,7 +141,10 @@ export const defaultHandoffEngineDeps = (): HandoffEngineDeps => ({
   commentIssue: commentOnLinearIssue,
   createIssue: createLinearIssue,
   createRelation: createLinearIssueRelation,
+  fetchUnfinishedBlockerIds,
   moveUnblockedDownstream: moveUnblockedDownstreamToTodo,
+  unlockDownstreamForPrePlan: unlockDownstreamParentsForPrePlan,
+  replenishTodoWatermark,
   checkParentReadyForAcceptance: isParentReadyForAcceptance,
   runReviewMerge: runReviewAutoMerge,
   notifyDingTalk: defaultNotifyDingTalk,
@@ -277,15 +300,18 @@ export class HandoffStateMachineEngine {
   private readonly ledgerFile: string;
   private readonly automationsDir: string;
   private readonly deps: HandoffEngineDeps;
+  private readonly todoWatermark: number;
   private readonly locks = new Map<string, Promise<unknown>>();
 
   constructor(params: {
     readonly automationsDir: string;
     readonly deps?: Partial<HandoffEngineDeps>;
+    readonly todoWatermark?: number;
   }) {
     this.automationsDir = params.automationsDir;
     this.ledgerFile = NodePath.join(params.automationsDir, "handoff-ledger.json");
     this.deps = { ...defaultHandoffEngineDeps(), ...params.deps };
+    this.todoWatermark = params.todoWatermark ?? DEFAULT_TODO_WATERMARK;
   }
 
   private withIssueLock<T>(lockKey: string, fn: () => Promise<T>): Promise<T> {
@@ -353,10 +379,39 @@ export class HandoffStateMachineEngine {
     return true;
   }
 
+  private async unlockDownstreamForPrePlanSafe(
+    linearAuth: string,
+    sourceIssueId: string,
+    routing: DelegateRoutingConfig,
+  ): Promise<ReadonlyArray<string>> {
+    try {
+      const unlocked = await this.deps.unlockDownstreamForPrePlan(linearAuth, sourceIssueId);
+      for (const issue of unlocked) {
+        const delegateId = resolveDelegateId(routing, issue.labels, "!plan");
+        const hasStage = issue.labels.some((l) =>
+          (DELIVER_STAGE_ALL_LABELS as ReadonlyArray<string>).includes(l),
+        );
+        await this.deps
+          .updateIssue(linearAuth, issue.id, {
+            ...(!hasStage ? { addLabels: ["!plan"] } : {}),
+            ...(delegateId ? { delegateId } : {}),
+          })
+          .catch(() => false);
+      }
+      return unlocked.map((u) => u.identifier);
+    } catch {
+      return [];
+    }
+  }
+
   private async executeTerminalSideEffects(
     linearAuth: string,
     info: LinearIssueWithComments,
-  ): Promise<{ readonly unlockedDownstream: number; readonly parentAcceptedKey?: string }> {
+  ): Promise<{
+    readonly unlockedDownstream: number;
+    readonly parentAcceptedKey?: string;
+    readonly replenishedKey?: string;
+  }> {
     let unlockedDownstream = 0;
     try {
       const moved = await this.deps.moveUnblockedDownstream(linearAuth, info.issue.id);
@@ -389,9 +444,38 @@ export class HandoffStateMachineEngine {
       });
     }
 
+    let replenishedKey: string | undefined;
+    if (this.todoWatermark > 0 && (info.issue.projectId || info.issue.teamId)) {
+      try {
+        const replenished = await this.deps.replenishTodoWatermark(linearAuth, {
+          ...(info.issue.projectId ? { projectId: info.issue.projectId } : {}),
+          ...(info.issue.teamId ? { teamId: info.issue.teamId } : {}),
+          watermark: this.todoWatermark,
+        });
+        if (replenished) {
+          const routing = loadDelegateRoutingConfig(this.automationsDir);
+          const entryStage = resolveInitialStageFromLabels(replenished.labels);
+          const delegateId = resolveDelegateId(routing, replenished.labels, entryStage);
+          const hasStage = replenished.labels.some((l) =>
+            (DELIVER_STAGE_ALL_LABELS as ReadonlyArray<string>).includes(l),
+          );
+          await this.deps
+            .updateIssue(linearAuth, replenished.id, {
+              ...(!hasStage ? { addLabels: [entryStage] } : {}),
+              ...(delegateId ? { delegateId } : {}),
+            })
+            .catch(() => false);
+          replenishedKey = replenished.identifier;
+        }
+      } catch {
+        // Non-fatal: watermark replenishment is best-effort.
+      }
+    }
+
     return {
       unlockedDownstream,
       ...(parentAcceptedKey ? { parentAcceptedKey } : {}),
+      ...(replenishedKey ? { replenishedKey } : {}),
     };
   }
 
@@ -408,20 +492,39 @@ export class HandoffStateMachineEngine {
       ...this.readIssueEntry(ledger, parentKey).createdSubtasks,
     };
 
+    const parentUnfinishedBlockers = await this.deps
+      .fetchUnfinishedBlockerIds(linearAuth, parentInfo.issue.id)
+      .catch(() => [] as ReadonlyArray<string>);
+
     const createdNow: Array<CreatedSubtaskRef> = [];
 
     for (const spec of subtasks) {
       if (existingMap[spec.stable_key]) {
         continue;
       }
-      const hasDeps = (spec.depends_on?.length ?? 0) > 0;
+      const isParentSubtask = PARENT_ONLY_DELIVER_TYPES.has(spec.deliver_type);
+      const inheritedBlockers = isParentSubtask ? [] : parentUnfinishedBlockers;
+      const hasDeps = (spec.depends_on?.length ?? 0) > 0 || inheritedBlockers.length > 0;
       const initialState = hasDeps ? "Backlog" : "Todo";
-      const labels = [spec.deliver_type, ...(spec.labels ?? [])];
+      const entryStage = resolveInitialStageForDeliverType(spec.deliver_type);
+
+      const labelSet = new Set<string>([spec.deliver_type, ...(spec.labels ?? [])]);
+      if (spec.requires_manual_acceptance !== true && spec.deliver_type !== "!gameplay") {
+        labelSet.add("!milestone-auto");
+      }
+      const hasExistingStage = [...labelSet].some((l) =>
+        (DELIVER_STAGE_ALL_LABELS as ReadonlyArray<string>).includes(l),
+      );
+      if (initialState === "Todo" && !hasExistingStage) {
+        labelSet.add(entryStage);
+      }
+      const labels = [...labelSet];
+
       const explicitAgent = spec.executor?.type === "agent" ? spec.executor.name : undefined;
       const delegateId =
-        spec.executor?.type === "human"
+        initialState !== "Todo" || spec.executor?.type === "human"
           ? undefined
-          : resolveDelegateId(routing, labels, "!implement", explicitAgent);
+          : resolveDelegateId(routing, labels, entryStage, explicitAgent);
 
       const created = await this.deps.createIssue(linearAuth, {
         teamId: parentInfo.issue.teamId ?? "",
@@ -449,7 +552,7 @@ export class HandoffStateMachineEngine {
       }
     }
 
-    // Wire Blocked-by dependencies between subtasks
+    // Wire Blocked-by dependencies between subtasks and inherit parent hard blockers onto leaf tasks
     for (const spec of subtasks) {
       const target = existingMap[spec.stable_key];
       if (!target) continue;
@@ -459,6 +562,17 @@ export class HandoffStateMachineEngine {
           await this.deps
             .createRelation(linearAuth, {
               issueId: blocker.id,
+              relatedIssueId: target.id,
+              type: "blocks",
+            })
+            .catch(() => false);
+        }
+      }
+      if (!PARENT_ONLY_DELIVER_TYPES.has(spec.deliver_type)) {
+        for (const parentBlockerId of parentUnfinishedBlockers) {
+          await this.deps
+            .createRelation(linearAuth, {
+              issueId: parentBlockerId,
               relatedIssueId: target.id,
               type: "blocks",
             })
@@ -593,6 +707,7 @@ export class HandoffStateMachineEngine {
             stateName: "In Progress",
             routeDelegateStage: "!implement",
           });
+          await this.unlockDownstreamForPrePlanSafe(params.linearAuth, info.issue.id, routing);
           action = "plan_to_implement";
           summary = "规划完成，直接进入 !implement";
         } else if (handoff.outcome === "split") {
@@ -618,6 +733,7 @@ export class HandoffStateMachineEngine {
               routing,
             });
             await applyStageTransition({ stage: null, stateName: "In Progress" });
+            await this.unlockDownstreamForPrePlanSafe(params.linearAuth, info.issue.id, routing);
             action = "plan_split_created";
             summary = `已幂等创建 ${createdSubtasks.length} 张子单并清除父单阶段标签`;
           }
@@ -1028,6 +1144,7 @@ export class HandoffStateMachineEngine {
         addLabels: swap.addLabels,
         removeLabels: swap.removeLabels,
       });
+      await this.unlockDownstreamForPrePlanSafe(params.linearAuth, info.issue.id, routing);
       this.updateLedger((cur) => {
         const curEntry = this.readIssueEntry(cur, issueKey);
         const { pendingSplit: _cleared, ...rest } = curEntry;

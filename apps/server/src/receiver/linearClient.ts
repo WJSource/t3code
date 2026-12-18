@@ -569,6 +569,399 @@ export const moveUnblockedDownstreamToTodo = async (
   return moved;
 };
 
+const PARENT_DELIVER_TYPES = new Set(["!gameplay", "!game-system"]);
+const KNOWN_DELIVER_TYPES = new Set([
+  "!gameplay",
+  "!game-system",
+  "!game-feature",
+  "!game-config",
+  "!game-asset",
+  "!localization",
+  "!bug-fix",
+  "!document",
+  "!automation-implementation",
+]);
+
+export interface UnlockedIssueRef {
+  readonly id: string;
+  readonly identifier: string;
+  readonly labels: ReadonlyArray<string>;
+}
+
+const isBlockerPastPlanning = (blocker: {
+  readonly state?: { readonly type: string } | null;
+  readonly labels?: { readonly nodes: ReadonlyArray<{ readonly name: string }> } | null;
+}): boolean => {
+  const stateType = blocker.state?.type;
+  if (stateType === "completed" || stateType === "canceled") return true;
+  if (stateType === "backlog") return false;
+  const names = (blocker.labels?.nodes ?? []).map((l) => l.name);
+  return !names.includes("!plan") && !names.includes("!plan-gate");
+};
+
+export const fetchUnfinishedBlockerIds = async (
+  authHeader: string,
+  issueId: string,
+): Promise<ReadonlyArray<string>> => {
+  const data = await graphql<{
+    readonly issue: {
+      readonly inverseRelations?: {
+        readonly nodes: ReadonlyArray<{
+          readonly type: string;
+          readonly issue?: {
+            readonly id: string;
+            readonly state?: { readonly type: string } | null;
+          } | null;
+        }>;
+      } | null;
+    } | null;
+  }>(
+    authHeader,
+    `
+      query UnfinishedBlockers($id: String!) {
+        issue(id: $id) {
+          inverseRelations(first: 50) {
+            nodes {
+              type
+              issue {
+                id
+                state {
+                  type
+                }
+              }
+            }
+          }
+        }
+      }
+    `,
+    { id: issueId },
+  );
+  return (data.issue?.inverseRelations?.nodes ?? [])
+    .filter(
+      (rel) =>
+        rel.type === "blocks" &&
+        rel.issue?.id &&
+        rel.issue.state?.type !== "completed" &&
+        rel.issue.state?.type !== "canceled",
+    )
+    .map((rel) => rel.issue!.id);
+};
+
+export const unlockDownstreamParentsForPrePlan = async (
+  authHeader: string,
+  sourceIssueRef: string,
+): Promise<ReadonlyArray<UnlockedIssueRef>> => {
+  const data = await graphql<{
+    readonly issue: {
+      readonly archivedAt?: string | null;
+      readonly relations?: {
+        readonly nodes: ReadonlyArray<{
+          readonly type: string;
+          readonly relatedIssue?: { readonly id: string } | null;
+        }>;
+      } | null;
+    } | null;
+  }>(
+    authHeader,
+    `
+      query DirectDownstreamForPrePlan($id: String!) {
+        issue(id: $id) {
+          archivedAt
+          relations(first: 50) {
+            nodes {
+              type
+              relatedIssue {
+                id
+              }
+            }
+          }
+        }
+      }
+    `,
+    { id: sourceIssueRef },
+  );
+  if (!data.issue || data.issue.archivedAt) return [];
+  const downstreamIds = (data.issue.relations?.nodes ?? [])
+    .filter((rel) => rel.type === "blocks" && rel.relatedIssue?.id)
+    .map((rel) => rel.relatedIssue!.id);
+
+  const unlocked: Array<UnlockedIssueRef> = [];
+  for (const candidateId of downstreamIds) {
+    const candidateData = await graphql<{
+      readonly issue: {
+        readonly id: string;
+        readonly identifier: string;
+        readonly archivedAt?: string | null;
+        readonly state?: { readonly name: string; readonly type: string } | null;
+        readonly labels?: { readonly nodes: ReadonlyArray<{ readonly name: string }> } | null;
+        readonly team?: {
+          readonly states: {
+            readonly nodes: ReadonlyArray<{
+              readonly id: string;
+              readonly name: string;
+              readonly type: string;
+            }>;
+          };
+        } | null;
+        readonly inverseRelations?: {
+          readonly nodes: ReadonlyArray<{
+            readonly type: string;
+            readonly issue?: {
+              readonly id: string;
+              readonly state?: { readonly type: string } | null;
+              readonly labels?: { readonly nodes: ReadonlyArray<{ readonly name: string }> } | null;
+            } | null;
+          }>;
+        } | null;
+      } | null;
+    }>(
+      authHeader,
+      `
+        query PrePlanCandidate($id: String!) {
+          issue(id: $id) {
+            id
+            identifier
+            archivedAt
+            state {
+              name
+              type
+            }
+            labels(first: 50) {
+              nodes {
+                name
+              }
+            }
+            team {
+              states(first: 100) {
+                nodes {
+                  id
+                  name
+                  type
+                }
+              }
+            }
+            inverseRelations(first: 50) {
+              nodes {
+                type
+                issue {
+                  id
+                  state {
+                    type
+                  }
+                  labels(first: 50) {
+                    nodes {
+                      name
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      `,
+      { id: candidateId },
+    );
+    const candidate = candidateData.issue;
+    if (!candidate || candidate.archivedAt || candidate.state?.type !== "backlog") continue;
+    const labelNames = (candidate.labels?.nodes ?? []).map((l) => l.name);
+    if (!labelNames.some((l) => PARENT_DELIVER_TYPES.has(l))) continue;
+    const blockers = (candidate.inverseRelations?.nodes ?? []).filter((r) => r.type === "blocks");
+    if (!blockers.every((b) => b.issue && isBlockerPastPlanning(b.issue))) continue;
+    const todoState = candidate.team?.states.nodes.find(
+      (s) => s.name === "Todo" || s.type === "unstarted",
+    );
+    if (!todoState) continue;
+    await graphql(
+      authHeader,
+      `
+        mutation MovePrePlanToTodo($id: String!, $stateId: String!) {
+          issueUpdate(id: $id, input: { stateId: $stateId }) {
+            success
+          }
+        }
+      `,
+      { id: candidate.id, stateId: todoState.id },
+    );
+    unlocked.push({ id: candidate.id, identifier: candidate.identifier, labels: labelNames });
+  }
+  return unlocked;
+};
+
+export const replenishTodoWatermark = async (
+  authHeader: string,
+  params: {
+    readonly projectId?: string;
+    readonly teamId?: string;
+    readonly watermark: number;
+  },
+): Promise<UnlockedIssueRef | null> => {
+  if (params.watermark <= 0) return null;
+  if (!params.projectId && !params.teamId) return null;
+
+  const filter: Record<string, unknown> = {
+    state: { type: { nin: ["completed", "canceled"] } },
+  };
+  if (params.projectId) {
+    filter.project = { id: { eq: params.projectId } };
+  } else if (params.teamId) {
+    filter.team = { id: { eq: params.teamId } };
+  }
+
+  const data = await graphql<{
+    readonly issues: {
+      readonly nodes: ReadonlyArray<{
+        readonly id: string;
+        readonly identifier: string;
+        readonly priority?: number | null;
+        readonly createdAt?: string | null;
+        readonly archivedAt?: string | null;
+        readonly assignee?: { readonly id: string } | null;
+        readonly delegate?: { readonly id: string } | null;
+        readonly state?: { readonly name: string; readonly type: string } | null;
+        readonly labels?: { readonly nodes: ReadonlyArray<{ readonly name: string }> } | null;
+        readonly team?: {
+          readonly states: {
+            readonly nodes: ReadonlyArray<{
+              readonly id: string;
+              readonly name: string;
+              readonly type: string;
+            }>;
+          };
+        } | null;
+        readonly inverseRelations?: {
+          readonly nodes: ReadonlyArray<{
+            readonly type: string;
+            readonly issue?: {
+              readonly id: string;
+              readonly state?: { readonly type: string } | null;
+              readonly labels?: { readonly nodes: ReadonlyArray<{ readonly name: string }> } | null;
+            } | null;
+          }>;
+        } | null;
+      }>;
+    };
+  }>(
+    authHeader,
+    `
+      query WatermarkScopeIssues($filter: IssueFilter) {
+        issues(first: 100, filter: $filter) {
+          nodes {
+            id
+            identifier
+            priority
+            createdAt
+            archivedAt
+            assignee {
+              id
+            }
+            delegate {
+              id
+            }
+            state {
+              name
+              type
+            }
+            labels(first: 50) {
+              nodes {
+                name
+              }
+            }
+            team {
+              states(first: 100) {
+                nodes {
+                  id
+                  name
+                  type
+                }
+              }
+            }
+            inverseRelations(first: 50) {
+              nodes {
+                type
+                issue {
+                  id
+                  state {
+                    type
+                  }
+                  labels(first: 50) {
+                    nodes {
+                      name
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    `,
+    { filter },
+  );
+
+  const nodes = (data.issues?.nodes ?? []).filter((n) => !n.archivedAt);
+  const activeCount = nodes.filter((n) => {
+    const stName = n.state?.name ?? "";
+    const stType = n.state?.type ?? "";
+    if (stName === "Blocked") return false;
+    return stName === "Todo" || stType === "unstarted" || stType === "started";
+  }).length;
+
+  if (activeCount >= params.watermark) return null;
+
+  const candidates = nodes
+    .filter((n) => {
+      if (n.state?.type !== "backlog") return false;
+      if (n.state?.name === "Blocked") return false;
+      const labels = (n.labels?.nodes ?? []).map((l) => l.name);
+      const isHumanOnly = Boolean(n.assignee?.id) && !n.delegate?.id && !labels.includes("!devin");
+      if (isHumanOnly) return false;
+      const hasDeliverType = labels.some((l) => KNOWN_DELIVER_TYPES.has(l));
+      if (!hasDeliverType && !labels.includes("!devin")) return false;
+      const blockers = (n.inverseRelations?.nodes ?? []).filter((r) => r.type === "blocks");
+      const isParent = labels.some((l) => PARENT_DELIVER_TYPES.has(l));
+      if (isParent) {
+        return blockers.every((b) => b.issue && isBlockerPastPlanning(b.issue));
+      }
+      return blockers.every(
+        (b) => b.issue?.state?.type === "completed" || b.issue?.state?.type === "canceled",
+      );
+    })
+    .toSorted((a, b) => {
+      const aLabels = (a.labels?.nodes ?? []).map((l) => l.name);
+      const bLabels = (b.labels?.nodes ?? []).map((l) => l.name);
+      const aParent = aLabels.some((l) => PARENT_DELIVER_TYPES.has(l)) ? 0 : 1;
+      const bParent = bLabels.some((l) => PARENT_DELIVER_TYPES.has(l)) ? 0 : 1;
+      if (aParent !== bParent) return aParent - bParent;
+      const aPrio = a.priority && a.priority > 0 ? a.priority : 5;
+      const bPrio = b.priority && b.priority > 0 ? b.priority : 5;
+      if (aPrio !== bPrio) return aPrio - bPrio;
+      return (a.createdAt ?? "").localeCompare(b.createdAt ?? "");
+    });
+
+  const chosen = candidates[0];
+  if (!chosen) return null;
+  const todoState = chosen.team?.states.nodes.find(
+    (s) => s.name === "Todo" || s.type === "unstarted",
+  );
+  if (!todoState) return null;
+  await graphql(
+    authHeader,
+    `
+      mutation ReplenishBacklogToTodo($id: String!, $stateId: String!) {
+        issueUpdate(id: $id, input: { stateId: $stateId }) {
+          success
+        }
+      }
+    `,
+    { id: chosen.id, stateId: todoState.id },
+  );
+  return {
+    id: chosen.id,
+    identifier: chosen.identifier,
+    labels: (chosen.labels?.nodes ?? []).map((l) => l.name),
+  };
+};
+
 export const listRecentActiveLinearIssues = async (
   authHeader: string,
   teamKeys?: ReadonlyArray<string>,

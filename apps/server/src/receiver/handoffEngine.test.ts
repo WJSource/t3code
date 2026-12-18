@@ -9,6 +9,7 @@ import {
   MAX_REWORK_BEFORE_CIRCUIT_BREAK,
   type HandoffEngineDeps,
 } from "./handoffEngine.ts";
+import { resolveMaxConcurrency, resolveTodoWatermark } from "./ReceiverService.ts";
 import type { LinearIssueWithComments } from "./linearClient.ts";
 import { normalizeGitLabWebhook, normalizeLinearWebhook } from "./matcher.ts";
 
@@ -507,5 +508,206 @@ describe("Linear AgentSessionEvent and GitLab review-ready normalization", () =>
     );
     expect(ev.gitlab?.reviewReadySha).toBe(sha);
     expect(ev.gitlab?.issueKey).toBe("UNITY-101");
+  });
+});
+
+describe("Concurrency & progression upgrades", () => {
+  it("propagates !milestone-auto by default, routes stage by deliver_type, and inherits parent blockers onto leaf tasks", async () => {
+    const dir = makeTempDir();
+    const createdIssues: Array<{
+      readonly title: string;
+      readonly stateName: string;
+      readonly labelNames: ReadonlyArray<string>;
+      readonly delegateId?: string;
+    }> = [];
+    const relations: Array<{ readonly issueId: string; readonly relatedIssueId: string }> = [];
+    const prePlanUnlocked: Array<string> = [];
+    const updatedIssues: Array<{
+      readonly id: string;
+      readonly addLabels?: ReadonlyArray<string>;
+      readonly delegateId?: string | null;
+    }> = [];
+    let seq = 0;
+
+    const deps: Partial<HandoffEngineDeps> = {
+      fetchIssue: async () => makeIssueInfo({ labels: ["!game-system", "!plan"] }),
+      updateIssue: async (_auth, id, ops) => {
+        updatedIssues.push({
+          id,
+          ...(ops.addLabels ? { addLabels: ops.addLabels } : {}),
+          ...(ops.delegateId !== undefined ? { delegateId: ops.delegateId } : {}),
+        });
+        return true;
+      },
+      commentIssue: async () => true,
+      fetchUnfinishedBlockerIds: async () => ["upstream-hard-blocker"],
+      unlockDownstreamForPrePlan: async () => {
+        prePlanUnlocked.push("UNITY-101");
+        return [{ id: "down-parent-1", identifier: "UNITY-301", labels: ["!game-system"] }];
+      },
+      createIssue: async (_auth, params) => {
+        seq += 1;
+        createdIssues.push({
+          title: params.title,
+          stateName: params.stateName,
+          labelNames: params.labelNames,
+          ...(params.delegateId ? { delegateId: params.delegateId } : {}),
+        });
+        return {
+          id: `child-id-${seq}`,
+          identifier: `UNITY-${200 + seq}`,
+          url: `https://linear.app/team/issue/UNITY-${200 + seq}`,
+        };
+      },
+      createRelation: async (_auth, params) => {
+        relations.push({ issueId: params.issueId, relatedIssueId: params.relatedIssueId });
+        return true;
+      },
+      notifyDingTalk: async () => undefined,
+    };
+
+    const engine = new HandoffStateMachineEngine({ automationsDir: dir, deps });
+    const res = await engine.submitHandoff({
+      rawHandoff: {
+        schema_version: "1.0",
+        handoff_id: "uuid-preplan-split-1",
+        issue_key: "UNITY-101",
+        stage: "!plan",
+        session_id: "sess-1",
+        outcome: "split",
+        summary: "提前拆单并扇出子系统",
+        payload: {
+          requires_human_confirmation: false,
+          subtasks: [
+            {
+              stable_key: "sub-sys",
+              title: "子系统父单",
+              description: "可并行规划的子系统",
+              deliver_type: "!game-system",
+            },
+            {
+              stable_key: "leaf-feat",
+              title: "叶子功能单",
+              description: "继承父单硬前置",
+              deliver_type: "!game-feature",
+            },
+            {
+              stable_key: "leaf-manual",
+              title: "需人工验收单",
+              description: "显式要求人工逐单验收",
+              deliver_type: "!game-asset",
+              requires_manual_acceptance: true,
+            },
+          ],
+        },
+      },
+      linearAuth: "lin_test",
+      writeComment: true,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.action).toBe("plan_split_created");
+    expect(createdIssues).toHaveLength(3);
+
+    // Sub-system parent goes directly to Todo with !plan + !milestone-auto + delegateId
+    expect(createdIssues[0]?.stateName).toBe("Todo");
+    expect(createdIssues[0]?.labelNames).toContain("!plan");
+    expect(createdIssues[0]?.labelNames).toContain("!milestone-auto");
+    expect(createdIssues[0]?.delegateId).toBeTruthy();
+
+    // Leaf tasks inherit parent's unfinished hard blocker -> Backlog, no premature delegateId
+    expect(createdIssues[1]?.stateName).toBe("Backlog");
+    expect(createdIssues[1]?.labelNames).toContain("!milestone-auto");
+    expect(createdIssues[1]?.delegateId).toBeUndefined();
+
+    // Explicit requires_manual_acceptance opts out of !milestone-auto
+    expect(createdIssues[2]?.stateName).toBe("Backlog");
+    expect(createdIssues[2]?.labelNames).not.toContain("!milestone-auto");
+
+    // Inherited blocker relations wired to leaf tasks only
+    expect(relations).toEqual([
+      { issueId: "upstream-hard-blocker", relatedIssueId: "child-id-2" },
+      { issueId: "upstream-hard-blocker", relatedIssueId: "child-id-3" },
+    ]);
+
+    // Downstream parent unlocked for pre-plan and routed with !plan
+    expect(prePlanUnlocked).toEqual(["UNITY-101"]);
+    expect(
+      updatedIssues.some((u) => u.id === "down-parent-1" && u.addLabels?.includes("!plan")),
+    ).toBe(true);
+  });
+
+  it("replenishes Todo watermark on terminal side effects when active queue is below threshold", async () => {
+    const dir = makeTempDir();
+    const updatedIssues: Array<{
+      readonly id: string;
+      readonly addLabels?: ReadonlyArray<string>;
+      readonly delegateId?: string | null;
+    }> = [];
+    const watermarkCalls: Array<{ readonly watermark: number; readonly projectId?: string }> = [];
+
+    const deps: Partial<HandoffEngineDeps> = {
+      fetchIssue: async () =>
+        makeIssueInfo({
+          labels: ["!game-feature", "!implement", "!milestone-auto"],
+          projectId: "proj-td",
+        }),
+      updateIssue: async (_auth, id, ops) => {
+        updatedIssues.push({
+          id,
+          ...(ops.addLabels ? { addLabels: ops.addLabels } : {}),
+          ...(ops.delegateId !== undefined ? { delegateId: ops.delegateId } : {}),
+        });
+        return true;
+      },
+      commentIssue: async () => true,
+      moveUnblockedDownstream: async () => [],
+      checkParentReadyForAcceptance: async () => ({ ready: false, reason: "not_ready" }),
+      replenishTodoWatermark: async (_auth, params) => {
+        watermarkCalls.push({
+          watermark: params.watermark,
+          ...(params.projectId ? { projectId: params.projectId } : {}),
+        });
+        return { id: "next-parent-id", identifier: "UNITY-401", labels: ["!game-system"] };
+      },
+      notifyDingTalk: async () => undefined,
+    };
+
+    const engine = new HandoffStateMachineEngine({ automationsDir: dir, deps, todoWatermark: 8 });
+    const res = await engine.submitHandoff({
+      rawHandoff: {
+        schema_version: "1.0",
+        handoff_id: "uuid-watermark-1",
+        issue_key: "UNITY-101",
+        stage: "!implement",
+        session_id: "sess-1",
+        outcome: "direct_done",
+        summary: "完成并触发水位补水",
+        payload: {},
+      },
+      linearAuth: "lin_test",
+      writeComment: true,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.action).toBe("implement_direct_done");
+    expect(watermarkCalls).toEqual([{ watermark: 8, projectId: "proj-td" }]);
+    expect(
+      updatedIssues.some(
+        (u) => u.id === "next-parent-id" && u.addLabels?.includes("!plan") && Boolean(u.delegateId),
+      ),
+    ).toBe(true);
+  });
+
+  it("supports unlimited concurrency (0), removes the 16 cap, and links default todo watermark", () => {
+    expect(resolveMaxConcurrency(undefined)).toBe(2);
+    expect(resolveMaxConcurrency("0")).toBe(0);
+    expect(resolveMaxConcurrency("6")).toBe(6);
+    expect(resolveMaxConcurrency("32")).toBe(32);
+
+    expect(resolveTodoWatermark(6, undefined)).toBe(8);
+    expect(resolveTodoWatermark(0, undefined)).toBe(8);
+    expect(resolveTodoWatermark(6, "10")).toBe(10);
+    expect(resolveTodoWatermark(6, "0")).toBe(0);
   });
 });

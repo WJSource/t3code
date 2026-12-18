@@ -171,12 +171,30 @@ export const isLinearRuleStillApplicable = (
   });
 };
 
-const resolveMaxConcurrency = (): number => {
-  const raw = Number(process.env.T3_RECEIVER_MAX_CONCURRENCY ?? "");
-  if (Number.isFinite(raw) && raw >= 1 && raw <= 16) {
+export const resolveMaxConcurrency = (
+  envValue: string | undefined = process.env.T3_RECEIVER_MAX_CONCURRENCY,
+): number => {
+  const trimmed = envValue?.trim() ?? "";
+  if (trimmed === "0") return 0;
+  const raw = Number(trimmed);
+  if (Number.isFinite(raw) && raw >= 1) {
     return Math.floor(raw);
   }
   return DEFAULT_MAX_CONCURRENCY;
+};
+
+export const resolveTodoWatermark = (
+  maxConcurrency: number,
+  envValue: string | undefined = process.env.T3_RECEIVER_TODO_WATERMARK,
+): number => {
+  const trimmed = envValue?.trim() ?? "";
+  if (trimmed !== "") {
+    const raw = Number(trimmed);
+    if (Number.isFinite(raw) && raw >= 0) {
+      return Math.floor(raw);
+    }
+  }
+  return maxConcurrency > 0 ? maxConcurrency + 2 : 8;
 };
 
 const isReconcilerDisabled = (): boolean => {
@@ -334,13 +352,15 @@ const make = Effect.gen(function* () {
   const storePaths = resolveRuleStorePaths(config.baseDir);
   ensureRuleStoreDirs(storePaths);
   loadDelegateRoutingConfig(storePaths.automationsDir);
+  const maxConcurrency = resolveMaxConcurrency();
+  const todoWatermark = resolveTodoWatermark(maxConcurrency);
   const handoffEngine = new HandoffStateMachineEngine({
     automationsDir: storePaths.automationsDir,
+    todoWatermark,
   });
 
-  const maxConcurrency = resolveMaxConcurrency();
   const reconcilerDisabled = isReconcilerDisabled();
-  const semaphore = yield* Semaphore.make(maxConcurrency);
+  const semaphore = maxConcurrency > 0 ? yield* Semaphore.make(maxConcurrency) : null;
   const seenIdem = new Map<string, { readonly ts: number; readonly runId: string }>();
   const cloudFallbackUntil = new Map<string, number>();
   const failureBackoff = new Map<string, { readonly count: number; readonly until: number }>();
@@ -1571,7 +1591,8 @@ const make = Effect.gen(function* () {
       ),
     );
 
-    yield* semaphore.withPermits(1)(executeThread).pipe(Effect.forkIn(scope));
+    const runEffect = semaphore ? semaphore.withPermits(1)(executeThread) : executeThread;
+    yield* runEffect.pipe(Effect.forkIn(scope));
     return queuedRecord;
   });
 

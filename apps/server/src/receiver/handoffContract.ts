@@ -83,6 +83,7 @@ export interface HandoffSubtaskSpec {
   readonly executor?: HandoffExecutorSpec;
   readonly priority?: number;
   readonly labels?: ReadonlyArray<string>;
+  readonly requires_manual_acceptance?: boolean;
 }
 
 export interface HandoffGitContext {
@@ -331,6 +332,12 @@ const parseSubtasks = (
     const labels = Array.isArray(item.labels)
       ? item.labels.filter((l): l is string => typeof l === "string" && l.trim().length > 0)
       : undefined;
+    const requiresManualAcceptance =
+      item.requires_manual_acceptance === true
+        ? true
+        : item.requires_manual_acceptance === false
+          ? false
+          : undefined;
 
     out.push({
       stable_key: stableKey,
@@ -341,6 +348,9 @@ const parseSubtasks = (
       ...(executor !== undefined ? { executor } : {}),
       ...(priority !== undefined ? { priority } : {}),
       ...(labels && labels.length > 0 ? { labels } : {}),
+      ...(requiresManualAcceptance !== undefined
+        ? { requires_manual_acceptance: requiresManualAcceptance }
+        : {}),
     });
   }
 
