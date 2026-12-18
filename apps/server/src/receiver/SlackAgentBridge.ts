@@ -22,7 +22,7 @@ class SlackBridgeError extends Schema.TaggedError<SlackBridgeError>()("SlackBrid
 }) {}
 
 const DEFAULT_ALLOWED_SLACK_USERS = "U0C5DMDTQG5";
-const DEFAULT_SLACK_AGENT_MODEL = "swe-2-1-max";
+const DEFAULT_SLACK_AGENT_MODEL = "swe-2-1-medium";
 const DEFAULT_SLACK_PROXY_URL = "http://127.0.0.1:7890";
 const SLACK_AGENT_TIMEOUT_MS = 15 * 60 * 1000;
 const MAX_SLACK_REPLY_CHARS = 3500;
