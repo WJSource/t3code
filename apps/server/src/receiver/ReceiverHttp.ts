@@ -91,6 +91,23 @@ export const layer = Layer.mergeAll(
     }),
   ),
 
+  HttpRouter.add(
+    "GET",
+    "/v1/oauth/linear/callback",
+    Effect.gen(function* () {
+      const request = yield* HttpServerRequest.HttpServerRequest;
+      const url = new URL(request.url, "http://127.0.0.1");
+      const code = url.searchParams.get("code") ?? "";
+      const error = url.searchParams.get("error") ?? "";
+      const body = error
+        ? `Linear OAuth error: ${error}\n`
+        : code
+          ? `Linear OAuth authorized!\n\nCODE=${code}\n`
+          : `No code parameter found in callback URL.\n`;
+      return HttpServerResponse.text(body, { status: error ? 400 : 200 });
+    }),
+  ),
+
   HttpRouter.add("OPTIONS", "/v1/automations", optionsOk),
   HttpRouter.add("OPTIONS", "/v1/automations/:id", optionsOk),
   HttpRouter.add("OPTIONS", "/v1/automations/:id/run", optionsOk),
