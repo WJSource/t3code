@@ -345,6 +345,7 @@ const make = Effect.gen(function* () {
   const failureBackoff = new Map<string, { readonly count: number; readonly until: number }>();
   const inFlightIssueRules = new Set<string>();
   const inFlightIssues = new Set<string>();
+  const activeAgentSessions = new Map<string, string>();
   const scheduleLastRun = new Map<string, number>();
   let runningCount = 0;
 
@@ -583,7 +584,10 @@ const make = Effect.gen(function* () {
     const linearAuth = params.event.linearAuth ?? secrets.linear_api_key;
     if (!linearAuth) return;
 
-    if (params.event.agentSession?.id) {
+    const issueKeyUpper = params.event.issue.identifier.toUpperCase();
+    const agentSessionId = params.event.agentSession?.id ?? activeAgentSessions.get(issueKeyUpper);
+
+    if (agentSessionId) {
       const rawAgentToken = secrets.linear_agent_token?.trim();
       const agentAuth = rawAgentToken
         ? rawAgentToken.startsWith("Bearer ")
@@ -596,14 +600,18 @@ const make = Effect.gen(function* () {
           : params.status === "completed"
             ? "response"
             : "error";
-      const activityBody =
+      const threadUrl = params.threadId
+        ? resolveThreadUrlForEvent(params.event, params.threadId)
+        : null;
+      const baseBody =
         params.status === "running"
           ? `本地执行中 (${params.runnerLabel}${params.model ? ` · ${params.model}` : ""})`
           : (params.summary ?? `本地执行状态：${params.status}`);
+      const activityBody = threadUrl ? `${baseBody}\n\n[查看会话日志](${threadUrl})` : baseBody;
       yield* Effect.tryPromise({
         try: () =>
           emitLinearAgentActivity(agentAuth, {
-            agentSessionId: params.event.agentSession!.id,
+            agentSessionId,
             type: activityType,
             body: activityBody,
           }),
@@ -611,12 +619,16 @@ const make = Effect.gen(function* () {
       }).pipe(
         Effect.tapError((err) =>
           Effect.logWarning("emitLinearAgentActivity failed", {
-            agentSessionId: params.event.agentSession!.id,
+            agentSessionId,
             error: String(err.cause),
           }),
         ),
         Effect.ignore,
       );
+      if (params.status !== "running") {
+        activeAgentSessions.delete(issueKeyUpper);
+      }
+      return;
     }
 
     if (params.syncLabels !== false && !params.event.agentSession?.id) {
@@ -1532,6 +1544,41 @@ const make = Effect.gen(function* () {
     for (const event of events) {
       const secrets = loadSecretsFromDisk(storePaths);
       const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+      if (
+        event.source === "linear" &&
+        event.eventType === "agent_session_created" &&
+        event.agentSession?.id &&
+        event.issue?.identifier
+      ) {
+        const issueKeyUpper = event.issue.identifier.toUpperCase();
+        activeAgentSessions.set(issueKeyUpper, event.agentSession.id);
+        const rawAgentToken = secrets.linear_agent_token?.trim();
+        const agentAuth = rawAgentToken
+          ? rawAgentToken.startsWith("Bearer ")
+            ? rawAgentToken
+            : `Bearer ${rawAgentToken}`
+          : linearAuth;
+        if (agentAuth) {
+          yield* Effect.tryPromise({
+            try: () =>
+              emitLinearAgentActivity(agentAuth, {
+                agentSessionId: event.agentSession!.id,
+                type: "thought",
+                body: `AutoDev-Local 已接单（${issueKeyUpper}），正在 Mac mini 本地调度执行...`,
+              }),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }).pipe(
+            Effect.tapError((err) =>
+              Effect.logWarning("initial agent activity failed", {
+                agentSessionId: event.agentSession!.id,
+                issue: issueKeyUpper,
+                error: String(err.cause),
+              }),
+            ),
+            Effect.ignore,
+          );
+        }
+      }
       if (linearAuth) {
         const handoffRes = yield* Effect.tryPromise({
           try: () =>
