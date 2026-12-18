@@ -165,7 +165,6 @@ export const DEFAULT_DELEGATE_ROUTING_CONFIG: DelegateRoutingConfig = {
   agents: {
     "codex-local": "1acae9ea-1117-4931-ab73-3bba158491ac",
     "codex-art": "8fd4f815-f5a8-4e4e-94eb-f9cc680e2567",
-    "codex-unity": "68bc1f4c-0470-4df1-bc32-2d99fc9844fd",
     codex: "dfccfed3-474b-44aa-a22f-5c1e350421d8",
     build: "c70ea53e-a141-454d-929b-16d211c4b207",
     "github-copilot": "68439e1f-3719-4a68-98ba-1536489b439a",
@@ -173,7 +172,7 @@ export const DEFAULT_DELEGATE_ROUTING_CONFIG: DelegateRoutingConfig = {
   default_agent: "codex-local",
   routes: [
     { deliver_type: "!game-asset", stage: "!implement", agent: "codex-art" },
-    { deliver_type: "!game-feature", stage: "!implement", agent: "codex-unity" },
+    { deliver_type: "!game-feature", stage: "!implement", agent: "codex-local" },
     { deliver_type: "!bug-fix", stage: "!implement", agent: "codex-local" },
     { stage: "!plan", agent: "codex-local" },
     { stage: "!implement", agent: "codex-local" },
