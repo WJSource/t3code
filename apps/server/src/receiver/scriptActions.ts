@@ -2051,6 +2051,10 @@ export const runLinearHealthWatchdog = async (params: {
   readonly nowMs?: number;
   readonly issuesOverride?: ReadonlyArray<NormalizedIssue>;
   readonly removeRunningLabel?: (issueId: string) => Promise<void>;
+  readonly sendSlackOverride?: (msg: {
+    readonly title: string;
+    readonly text: string;
+  }) => Promise<boolean>;
 }): Promise<WatchdogRunResult> => {
   // oxlint-disable-next-line effecttsgo/global-date -- standalone script timestamp fallback
   const nowMs = params.nowMs ?? Date.now();
@@ -2150,15 +2154,19 @@ export const runLinearHealthWatchdog = async (params: {
       healed,
       anomalies: freshAnomalies.map((a) => a.line),
     });
-    const res = await sendSlackNotification({
-      secrets: params.secrets,
-      title,
-      text,
-      ...(params.slackThreadsFile ? { slackThreadsFile: params.slackThreadsFile } : {}),
-      nowIso,
-    });
-    sentSlack = res.ok;
-    if (res.ok) {
+    const ok = params.sendSlackOverride
+      ? await params.sendSlackOverride({ title, text })
+      : (
+          await sendSlackNotification({
+            secrets: params.secrets,
+            title,
+            text,
+            ...(params.slackThreadsFile ? { slackThreadsFile: params.slackThreadsFile } : {}),
+            nowIso,
+          })
+        ).ok;
+    sentSlack = ok;
+    if (ok) {
       for (const item of freshAnomalies) {
         state.anomalyNotifiedAt[item.key] = nowMs;
       }

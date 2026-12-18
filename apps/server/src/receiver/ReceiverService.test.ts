@@ -1167,6 +1167,7 @@ action:
     const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-watchdog-test-"));
     tmpDirs.push(dir);
     const removedIds: string[] = [];
+    const sentCards: Array<{ readonly title: string; readonly text: string }> = [];
     const healRes = await runLinearHealthWatchdog({
       secrets: {},
       runningIssueKeys: new Set(["LAB-701"]),
@@ -1177,8 +1178,15 @@ action:
       removeRunningLabel: async (issueId) => {
         removedIds.push(issueId);
       },
+      sendSlackOverride: async (msg) => {
+        sentCards.push(msg);
+        return true;
+      },
     });
     expect(healRes.ok).toBe(true);
+    expect(healRes.sentSlack).toBe(true);
+    expect(sentCards).toHaveLength(1);
+    expect(sentCards[0]?.text).toContain("LAB-702");
     expect(removedIds).toEqual(["id-ghost"]);
     expect(healRes.reconcileIssueKeys).toEqual(["LAB-702", "LAB-703"]);
     expect(healRes.healed.length).toBe(2);
@@ -1190,6 +1198,7 @@ action:
       stateFile: NodePath.join(dir, "watchdog-state-clean.json"),
       nowMs,
       issuesOverride: [issues[0]!],
+      sendSlackOverride: async () => true,
     });
     expect(silentRes.ok).toBe(true);
     expect(silentRes.sentSlack).toBe(false);
