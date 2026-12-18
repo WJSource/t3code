@@ -1546,7 +1546,8 @@ const make = Effect.gen(function* () {
       const linearAuth = event.linearAuth ?? secrets.linear_api_key;
       if (
         event.source === "linear" &&
-        event.eventType === "agent_session_created" &&
+        (event.eventType === "agent_session_created" ||
+          event.eventType === "agent_session_prompted") &&
         event.agentSession?.id &&
         event.issue?.identifier
       ) {
@@ -1558,6 +1559,12 @@ const make = Effect.gen(function* () {
             ? rawAgentToken
             : `Bearer ${rawAgentToken}`
           : linearAuth;
+        yield* Effect.logInfo("acknowledging Linear AgentSessionEvent", {
+          issue: issueKeyUpper,
+          eventType: event.eventType,
+          agentSessionId: event.agentSession.id,
+          hasAgentToken: Boolean(rawAgentToken),
+        });
         if (agentAuth) {
           yield* Effect.tryPromise({
             try: () =>
@@ -1568,6 +1575,13 @@ const make = Effect.gen(function* () {
               }),
             catch: (cause) => new ReceiverOperationError({ cause }),
           }).pipe(
+            Effect.tap((ok) =>
+              Effect.logInfo("initial agent activity emitted", {
+                agentSessionId: event.agentSession!.id,
+                issue: issueKeyUpper,
+                ok,
+              }),
+            ),
             Effect.tapError((err) =>
               Effect.logWarning("initial agent activity failed", {
                 agentSessionId: event.agentSession!.id,

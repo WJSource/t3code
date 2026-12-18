@@ -23,7 +23,10 @@ const graphql = async <T>(
     signal: AbortSignal.timeout(20_000),
   });
   if (!response.ok) {
-    throw new Error(`Linear GraphQL HTTP ${response.status}`);
+    const errText = await response.text().catch(() => "");
+    throw new Error(
+      `Linear GraphQL HTTP ${response.status}${errText ? `: ${errText.slice(0, 300)}` : ""}`,
+    );
   }
   const json = (await response.json()) as GraphQLResponse<T>;
   if (json.errors && json.errors.length > 0) {
@@ -942,30 +945,26 @@ export const emitLinearAgentActivity = async (
     readonly body: string;
   },
 ): Promise<boolean> => {
-  try {
-    const data = await graphql<{
-      readonly agentActivityCreate: { readonly success: boolean };
-    }>(
-      authHeader,
-      `
-        mutation EmitAgentActivity($input: AgentActivityCreateInput!) {
-          agentActivityCreate(input: $input) {
-            success
-          }
+  const data = await graphql<{
+    readonly agentActivityCreate: { readonly success: boolean };
+  }>(
+    authHeader,
+    `
+      mutation EmitAgentActivity($input: AgentActivityCreateInput!) {
+        agentActivityCreate(input: $input) {
+          success
         }
-      `,
-      {
-        input: {
-          agentSessionId: params.agentSessionId,
-          content: {
-            type: params.type,
-            body: params.body,
-          },
+      }
+    `,
+    {
+      input: {
+        agentSessionId: params.agentSessionId,
+        content: {
+          type: params.type,
+          body: params.body,
         },
       },
-    );
-    return data.agentActivityCreate.success;
-  } catch {
-    return false;
-  }
+    },
+  );
+  return data.agentActivityCreate.success;
 };
