@@ -417,7 +417,7 @@ const make = Effect.gen(function* () {
         catch: (cause) => new ReceiverOperationError({ cause }),
       }).pipe(Effect.ignore);
     }
-    if (onFailure.notify_dingtalk) {
+    if (onFailure.notify_dingtalk || (onFailure.fallback_cloud && failCount <= 2)) {
       const notifyNow = yield* nowIso;
       yield* Effect.tryPromise({
         try: () =>

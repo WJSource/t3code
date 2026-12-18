@@ -960,5 +960,65 @@ action:
         nowMs,
       }).skip,
     ).toBe(false);
+
+    expect(
+      shouldSkipDotmailEvent({
+        issue: {
+          identifier: "LAB-604",
+          stateName: "Blocked",
+          description: "子单编译报错",
+          labels: ["!implement", "!bug-fix"],
+          parentIdentifier: "LAB-600",
+        },
+        dedupeMap: {},
+        nowMs,
+      }),
+    ).toEqual({
+      skip: true,
+      reason: "skipped:child_blocked_local_assist",
+      dedupeKey: "LAB-604:Blocked",
+    });
+
+    expect(
+      shouldSkipDotmailEvent({
+        issue: {
+          identifier: "LAB-600",
+          stateName: "Blocked",
+          description: "父单验收发现缺口",
+          labels: ["!gameplay", "!milestone-auto"],
+        },
+        dedupeMap: {},
+        nowMs,
+      }).skip,
+    ).toBe(false);
+
+    expect(
+      shouldSkipDotmailEvent({
+        issue: {
+          identifier: "LAB-605",
+          stateName: "Blocked",
+          description: "独立立项讨论阻塞",
+          labels: [],
+        },
+        dedupeMap: {},
+        nowMs,
+      }).skip,
+    ).toBe(false);
+
+    const failureCard = buildDingTalkNotifyMessage({
+      issue: {
+        identifier: "LAB-604",
+        title: "修复塔防编译报错",
+        stateName: "In Progress",
+        labels: ["!implement", "!bug-fix"],
+        url: "https://linear.app/wenjingai/issue/LAB-604",
+      },
+      isManualAcceptance: false,
+      threadUrl: "http://127.0.0.1:3873/threads/env/t-fail",
+      failureRule: "delegate-implement",
+    });
+    expect(failureCard.title).toBe("本地执行失败：LAB-604");
+    expect(failureCard.text).toContain("delegate-implement");
+    expect(failureCard.text).toContain("直达失败会话日志");
   });
 });

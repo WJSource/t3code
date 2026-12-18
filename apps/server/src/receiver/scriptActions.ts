@@ -152,21 +152,31 @@ export const buildDingTalkNotifyMessage = (params: {
   readonly isManualAcceptance: boolean;
   readonly threadUrl?: string | null;
   readonly assistantReady?: boolean;
+  readonly failureRule?: string | null;
 }): { readonly title: string; readonly text: string } => {
-  const { issue, isManualAcceptance, threadUrl, assistantReady } = params;
-  const title = isManualAcceptance
-    ? `需要你验收：${issue.identifier}`
-    : `需要你处理：${issue.identifier}`;
+  const { issue, isManualAcceptance, threadUrl, assistantReady, failureRule } = params;
+  const title = failureRule
+    ? `本地执行失败：${issue.identifier}`
+    : isManualAcceptance
+      ? `需要你验收：${issue.identifier}`
+      : `需要你处理：${issue.identifier}`;
   const bodyLines = [
     `**${issue.identifier}** ${issue.title}`,
     `状态：\`${issue.stateName}\` ｜ 标签：${issue.labels.join(", ") || "无"}`,
   ];
+  if (failureRule) {
+    bodyLines.push(
+      `失败规则：\`${failureRule}\`（云端自动回退已关闭，可直接在线程回复指示续跑或 \`@Devin\` 接手）`,
+    );
+  }
   if (threadUrl) {
-    const agentLabel = isManualAcceptance
-      ? "直达验收/处理 Agent"
-      : assistantReady
-        ? "直达处理 Agent（已整理方案等你拍板）"
-        : "直达处理 Agent";
+    const agentLabel = failureRule
+      ? "直达失败会话日志"
+      : isManualAcceptance
+        ? "直达验收/处理 Agent"
+        : assistantReady
+          ? "直达处理 Agent（已整理方案等你拍板）"
+          : "直达处理 Agent";
     bodyLines.push(`**${agentLabel}**：[点击进入对话](${threadUrl})`);
   }
   bodyLines.push(
@@ -256,6 +266,17 @@ export const sanitizeTextForDotmail = (text: string, maxLen = 1500): string => {
 };
 
 const PARENT_COORDINATION_LABELS = new Set(["!gameplay", "!game-system"]);
+const LOCAL_TECHNICAL_DELIVERY_LABELS = new Set([
+  "!implement",
+  "!review",
+  "!triage",
+  "!bug-fix",
+  "!game-asset",
+  "!game-ui",
+  "!game-config",
+  "!localization",
+  "!ci-cd",
+]);
 
 export const shouldSkipDotmailEvent = (params: {
   readonly issue: Pick<NormalizedIssue, "identifier" | "stateName" | "description"> & {
@@ -274,22 +295,30 @@ export const shouldSkipDotmailEvent = (params: {
   }
   const labels = params.issue.labels;
   if (labels) {
-    if (stateLower === "blocked" && labels.includes("!git-permission-denied")) {
-      return { skip: true, reason: "skipped:git_permission_local_recheck", dedupeKey };
-    }
-    if (stateLower === "in review" || stateLower === "done") {
-      const isParentOrMilestone =
-        labels.some((l) => PARENT_COORDINATION_LABELS.has(l)) ||
-        isMilestoneParentIssue({
-          labels,
-          ...(params.issue.parentId !== undefined ? { parentId: params.issue.parentId } : {}),
-          ...(params.issue.parentIdentifier !== undefined
-            ? { parentIdentifier: params.issue.parentIdentifier }
-            : {}),
-        });
-      if (!isParentOrMilestone) {
-        return { skip: true, reason: "skipped:routine_child_state_local", dedupeKey };
+    const isParentOrMilestone =
+      labels.some((l) => PARENT_COORDINATION_LABELS.has(l)) ||
+      isMilestoneParentIssue({
+        labels,
+        ...(params.issue.parentId !== undefined ? { parentId: params.issue.parentId } : {}),
+        ...(params.issue.parentIdentifier !== undefined
+          ? { parentIdentifier: params.issue.parentIdentifier }
+          : {}),
+      });
+    if (stateLower === "blocked") {
+      if (labels.includes("!git-permission-denied")) {
+        return { skip: true, reason: "skipped:git_permission_local_recheck", dedupeKey };
       }
+      const isChildTechnical =
+        !isParentOrMilestone &&
+        (Boolean(params.issue.parentId) ||
+          Boolean(params.issue.parentIdentifier) ||
+          labels.some((l) => LOCAL_TECHNICAL_DELIVERY_LABELS.has(l)));
+      if (isChildTechnical) {
+        return { skip: true, reason: "skipped:child_blocked_local_assist", dedupeKey };
+      }
+    }
+    if ((stateLower === "in review" || stateLower === "done") && !isParentOrMilestone) {
+      return { skip: true, reason: "skipped:routine_child_state_local", dedupeKey };
     }
   }
   const cooldownMs = params.cooldownMs ?? DOTMAIL_COOLDOWN_MS;
@@ -1891,27 +1920,40 @@ export const executeScriptAction = async (
         }
       }
 
+      const failureRule = event.eventType.startsWith("failed_from:")
+        ? event.eventType.slice("failed_from:".length)
+        : null;
       const isManualAcceptance =
-        effectiveIssue.labels.includes("!review") && requiresManualAcceptance(effectiveIssue);
-      const dedupeKey = `${effectiveIssue.identifier}:${effectiveIssue.stateName}:${isManualAcceptance ? "accept" : "blocked"}`;
+        !failureRule &&
+        effectiveIssue.labels.includes("!review") &&
+        requiresManualAcceptance(effectiveIssue);
+      const dedupeKey = failureRule
+        ? `${effectiveIssue.identifier}:${event.eventType}:failed`
+        : `${effectiveIssue.identifier}:${effectiveIssue.stateName}:${isManualAcceptance ? "accept" : "blocked"}`;
       const seen = readDingTalkDedupe(options?.dedupeFile);
       if (dedupeKey in seen) {
         return { ok: true, summary: "deduped_persistent" };
       }
 
       if (full) {
-        if (!isManualAcceptance && full.issue.stateName !== "Blocked") {
-          return { ok: true, summary: `skipped:state_now_${full.issue.stateName}` };
-        }
-        if (isManualAcceptance && !hasLatestReviewApproval(full.comments)) {
-          return { ok: true, summary: "skipped:review_not_approved_yet" };
-        }
-        const alreadyNotified = full.comments.some(
-          (c) => c.body.includes("已发过钉钉提醒") || c.body.includes("已发过 Slack 提醒"),
-        );
-        if (alreadyNotified) {
-          recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
-          return { ok: true, summary: "deduped_already_notified" };
+        if (failureRule) {
+          if (full.issue.stateName === "Done" || full.issue.stateName === "Canceled") {
+            return { ok: true, summary: `skipped:state_now_${full.issue.stateName}` };
+          }
+        } else {
+          if (!isManualAcceptance && full.issue.stateName !== "Blocked") {
+            return { ok: true, summary: `skipped:state_now_${full.issue.stateName}` };
+          }
+          if (isManualAcceptance && !hasLatestReviewApproval(full.comments)) {
+            return { ok: true, summary: "skipped:review_not_approved_yet" };
+          }
+          const alreadyNotified = full.comments.some(
+            (c) => c.body.includes("已发过钉钉提醒") || c.body.includes("已发过 Slack 提醒"),
+          );
+          if (alreadyNotified) {
+            recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
+            return { ok: true, summary: "deduped_already_notified" };
+          }
         }
       }
 
@@ -1920,6 +1962,7 @@ export const executeScriptAction = async (
         isManualAcceptance,
         threadUrl: options?.threadUrl ?? null,
         assistantReady: event.eventType === "chained_from:human-decision-assist",
+        failureRule,
       });
       if (hasSlack) {
         const res = await sendSlackNotification({
