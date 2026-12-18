@@ -13,11 +13,13 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -58,6 +60,7 @@ import {
   buildSkillInjectionBlock,
   ensureRuleStoreDirs,
   hasActiveLease,
+  hasActiveLeaseForIssue,
   loadReposConfigFromDisk,
   loadRulesFromDisk,
   loadSecretsFromDisk,
@@ -69,6 +72,7 @@ import {
   releaseLeasesForIssue,
   resolveActionSkills,
   resolveRuleStorePaths,
+  shortenLease,
   updateRuleOnDisk,
 } from "./ruleStore.ts";
 import {
@@ -95,6 +99,7 @@ import { resolveSlackBridgeConfig, runSlackAgentBridgeLoop } from "./SlackAgentB
 import {
   isDisallowedProvider,
   type NormalizedEvent,
+  type NormalizedIssue,
   type ReceiverRule,
   type ReceiverRulePatch,
   type ReceiverRunRecord,
@@ -105,6 +110,56 @@ const IDEM_TTL_MS = 10 * 60 * 1000;
 const FALLBACK_TTL_MS = 15 * 60 * 1000;
 const RECONCILE_INTERVAL = Duration.minutes(2);
 const DEFAULT_MAX_CONCURRENCY = 2;
+export const RESTART_LEASE_GRACE_MS = 5 * 60 * 1000;
+
+const SESSION_STATUS_LABELS = new Set(["!running", "!finished"]);
+const TERMINAL_LINEAR_STATES = new Set(["Blocked", "Done", "Canceled", "Duplicate"]);
+
+export const shouldSkipForRunningLabel = (
+  rule: ReceiverRule,
+  issue: NormalizedIssue | undefined,
+): boolean => {
+  if (rule.action.type === "script" || !issue) return false;
+  if (rule.id === "human-decision-assist") return false;
+  return issue.labels.includes("!running");
+};
+
+export const shouldReleaseRemoteLeasesOnEvent = (event: NormalizedEvent): boolean => {
+  if (event.source !== "linear" || !event.issue) return false;
+  if (TERMINAL_LINEAR_STATES.has(event.issue.stateName)) return true;
+  if (event.issue.labels.includes("!running")) return false;
+  if (event.eventType === "label_added") {
+    const added = event.issue.addedLabel;
+    return added !== undefined && !SESSION_STATUS_LABELS.has(added);
+  }
+  return event.eventType === "label_removed";
+};
+
+export const isLinearRuleStillApplicable = (
+  rule: ReceiverRule,
+  issue: NormalizedIssue,
+  archived: boolean,
+): boolean => {
+  if (archived) return false;
+  if (shouldSkipForRunningLabel(rule, issue)) return false;
+  const when = rule.trigger.when;
+  const { added_label: _ignoredAddedLabel, ...restWhen } = when ?? {};
+  const ruleForLiveCheck: ReceiverRule = {
+    ...rule,
+    trigger: {
+      ...rule.trigger,
+      events: ["reconcile"],
+      ...(when !== undefined ? { when: restWhen } : {}),
+    },
+  };
+  return matchRule(ruleForLiveCheck, {
+    source: "linear",
+    eventType: "reconcile",
+    idempotencyKey: `live:${issue.identifier}`,
+    issue,
+    rawPayload: { liveCheck: true },
+  });
+};
 
 const resolveMaxConcurrency = (): number => {
   const raw = Number(process.env.T3_RECEIVER_MAX_CONCURRENCY ?? "");
@@ -599,6 +654,30 @@ const make = Effect.gen(function* () {
           try: () => fetchLinearIssue(linearAuthForCircuit, event.issue!.id),
           catch: (cause) => new ReceiverOperationError({ cause }),
         }).pipe(Effect.orElseSucceed(() => null));
+        if (
+          latestInfo &&
+          event.source === "linear" &&
+          event.eventType !== "reconcile" &&
+          event.eventType !== "manual" &&
+          !event.eventType.startsWith("chained_from:") &&
+          !isLinearRuleStillApplicable(rule, latestInfo.issue, latestInfo.archived)
+        ) {
+          const skippedRecord: ReceiverRunRecord = {
+            runId,
+            ruleId: rule.id,
+            ruleName: rule.name,
+            source: event.source,
+            eventType: event.eventType,
+            ...(issueKey !== undefined ? { issueKey } : {}),
+            ...(issueUrl !== undefined ? { issueUrl } : {}),
+            status: "skipped",
+            summary: "skipped:stale_webhook_or_already_running",
+            startedAt,
+            finishedAt: yield* nowIso,
+          };
+          appendRunRecord(storePaths, skippedRecord);
+          return skippedRecord;
+        }
         const nowMs = yield* Clock.currentTimeMillis;
         const recentTimeouts = latestInfo
           ? countRecentRuleTimeouts(latestInfo.comments, [rule.id, remoteAction.rule_id], nowMs)
@@ -734,12 +813,31 @@ const make = Effect.gen(function* () {
 
     const effectivePrecheck =
       action.precheck ?? (rule.id === "local-review" ? "review_not_already_approved" : undefined);
-    if (effectivePrecheck) {
+    const shouldLiveCheckWebhook =
+      event.source === "linear" &&
+      event.issue !== undefined &&
+      event.eventType !== "reconcile" &&
+      event.eventType !== "manual" &&
+      !event.eventType.startsWith("chained_from:");
+    if (effectivePrecheck || shouldLiveCheckWebhook) {
       const secrets = loadSecretsFromDisk(storePaths);
       const linearAuth = event.linearAuth ?? secrets.linear_api_key;
       if (linearAuth) {
         let skipReason: string | null = null;
-        if (effectivePrecheck === "git_permission_denied") {
+        let fetchedLiveIssue: Awaited<ReturnType<typeof fetchLinearIssue>> | undefined;
+        if (shouldLiveCheckWebhook && event.issue) {
+          fetchedLiveIssue = yield* Effect.tryPromise({
+            try: () => fetchLinearIssue(linearAuth, event.issue!.id),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }).pipe(Effect.orElseSucceed(() => null));
+          if (
+            fetchedLiveIssue &&
+            !isLinearRuleStillApplicable(rule, fetchedLiveIssue.issue, fetchedLiveIssue.archived)
+          ) {
+            skipReason = "skipped:stale_webhook_or_already_running";
+          }
+        }
+        if (skipReason === null && effectivePrecheck === "git_permission_denied") {
           const hasAny = yield* Effect.tryPromise({
             try: () => hasBlockedGitPermissionIssues(linearAuth),
             catch: (cause) => new ReceiverOperationError({ cause }),
@@ -747,7 +845,7 @@ const make = Effect.gen(function* () {
           if (!hasAny) {
             skipReason = "precheck: no Blocked + !git-permission-denied issues";
           }
-        } else if (effectivePrecheck === "parent_all_children_terminal") {
+        } else if (skipReason === null && effectivePrecheck === "parent_all_children_terminal") {
           if (!issueKey) {
             skipReason = "precheck: missing issueKey";
           } else {
@@ -759,11 +857,18 @@ const make = Effect.gen(function* () {
               skipReason = `precheck: ${check.reason}`;
             }
           }
-        } else if (effectivePrecheck === "review_not_already_approved" && issueKey) {
-          const fetched = yield* Effect.tryPromise({
-            try: () => fetchLinearIssue(linearAuth, issueKey),
-            catch: (cause) => new ReceiverOperationError({ cause }),
-          }).pipe(Effect.orElseSucceed(() => null));
+        } else if (
+          skipReason === null &&
+          effectivePrecheck === "review_not_already_approved" &&
+          issueKey
+        ) {
+          const fetched =
+            fetchedLiveIssue !== undefined
+              ? fetchedLiveIssue
+              : yield* Effect.tryPromise({
+                  try: () => fetchLinearIssue(linearAuth, issueKey),
+                  catch: (cause) => new ReceiverOperationError({ cause }),
+                }).pipe(Effect.orElseSucceed(() => null));
           if (fetched && hasLatestReviewApproval(fetched.comments)) {
             skipReason = "precheck: already approved, waiting for CI or !accepted";
           }
@@ -991,6 +1096,8 @@ const make = Effect.gen(function* () {
       );
     }
 
+    let launchedThreadId: ThreadId | null = null;
+
     const executeThread = Effect.gen(function* () {
       runningCount += 1;
       const projectId = yield* resolveOrBootstrapProject(workspaceRoot, projectTitle);
@@ -1023,6 +1130,7 @@ const make = Effect.gen(function* () {
         createdBy: "system",
         creationSource: "server",
       });
+      launchedThreadId = launched.threadId;
 
       if (event.issue) {
         yield* threadIssues
@@ -1258,22 +1366,36 @@ const make = Effect.gen(function* () {
           yield* applyThreadFailureAction(rule, action, event, msg);
         }),
       ),
-      Effect.ensuring(
-        Clock.currentTimeMillis.pipe(
-          Effect.tap((endNow) =>
-            Effect.sync(() => {
-              if (inFlightKey) {
-                inFlightIssueRules.delete(inFlightKey);
-              }
-              if (issueKey) {
-                inFlightIssues.delete(issueKey);
-                releaseLease(storePaths, rule.id, issueKey, runId, endNow);
-              }
-              runningCount = Math.max(0, runningCount - 1);
-            }),
-          ),
-          Effect.asVoid,
-        ),
+      Effect.onExit((exit) =>
+        Effect.gen(function* () {
+          const interrupted = Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause);
+          if (interrupted && launchedThreadId !== null) {
+            yield* orchestrator
+              .dispatch({
+                type: "thread.stop",
+                commandId: CommandId.make(`receiver:shutdown-stop:${runId}`),
+                threadId: launchedThreadId,
+                stopDelegatedTasks: true,
+                reason: "Receiver shutting down",
+              })
+              .pipe(Effect.ignore);
+          }
+          const endNow = yield* Clock.currentTimeMillis;
+          if (inFlightKey) {
+            inFlightIssueRules.delete(inFlightKey);
+          }
+          if (issueKey) {
+            inFlightIssues.delete(issueKey);
+            if (interrupted) {
+              // Preserve a short grace lease across restart so the new process's startup
+              // reconcile does not immediately re-dispatch while the previous child winds down.
+              shortenLease(storePaths, rule.id, issueKey, runId, endNow, RESTART_LEASE_GRACE_MS);
+            } else {
+              releaseLease(storePaths, rule.id, issueKey, runId, endNow);
+            }
+          }
+          runningCount = Math.max(0, runningCount - 1);
+        }),
       ),
       Effect.catchCause((cause) =>
         Effect.logWarning("Receiver thread execution failed", { ruleId: rule.id, cause }),
@@ -1291,24 +1413,30 @@ const make = Effect.gen(function* () {
     const rules = loadRulesFromDisk(storePaths);
     const records: Array<ReceiverRunRecord> = [];
     for (const event of events) {
-      if (
-        event.source === "linear" &&
-        event.issue &&
-        (event.eventType === "label_added" ||
-          event.eventType === "label_removed" ||
-          ["Blocked", "Done", "Canceled", "Duplicate"].includes(event.issue.stateName))
-      ) {
-        releaseLeasesForIssue(storePaths, event.issue.identifier, now, { onlyKind: "remote" });
+      if (shouldReleaseRemoteLeasesOnEvent(event)) {
+        releaseLeasesForIssue(storePaths, event.issue!.identifier, now, { onlyKind: "remote" });
       }
       for (const rule of rules) {
         if (!matchRule(rule, event)) continue;
         const issueKey = event.issue?.identifier ?? event.gitlab?.issueKey;
         if (
+          event.eventType === "label_added" &&
+          event.issue?.addedLabel !== undefined &&
+          SESSION_STATUS_LABELS.has(event.issue.addedLabel) &&
+          rule.action.type !== "script"
+        ) {
+          continue;
+        }
+        if (shouldSkipForRunningLabel(rule, event.issue)) {
+          continue;
+        }
+        if (
           issueKey &&
           rule.action.type !== "script" &&
           (inFlightIssues.has(issueKey) ||
             inFlightIssueRules.has(`${rule.id}:${issueKey}`) ||
-            hasActiveLease(storePaths, rule.id, issueKey, now))
+            hasActiveLease(storePaths, rule.id, issueKey, now) ||
+            hasActiveLeaseForIssue(storePaths, issueKey, now))
         ) {
           continue;
         }
@@ -1366,11 +1494,13 @@ const make = Effect.gen(function* () {
           continue;
         }
         if (isInFailureBackoff(rule.id, issue.identifier, now)) continue;
+        if (shouldSkipForRunningLabel(rule, issue)) continue;
         if (
           rule.action.type !== "script" &&
           (inFlightIssues.has(issue.identifier) ||
             inFlightIssueRules.has(`${rule.id}:${issue.identifier}`) ||
-            hasActiveLease(storePaths, rule.id, issue.identifier, now))
+            hasActiveLease(storePaths, rule.id, issue.identifier, now) ||
+            hasActiveLeaseForIssue(storePaths, issue.identifier, now))
         ) {
           continue;
         }

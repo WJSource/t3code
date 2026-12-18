@@ -25,16 +25,24 @@ import {
   verifyLinearSignature,
 } from "./matcher.ts";
 import {
+  isLinearRuleStillApplicable,
+  RESTART_LEASE_GRACE_MS,
+  shouldReleaseRemoteLeasesOnEvent,
+  shouldSkipForRunningLabel,
+} from "./ReceiverService.ts";
+import {
   acquireLease,
   buildSkillInjectionBlock,
   ensureRuleStoreDirs,
   hasActiveLease,
+  hasActiveLeaseForIssue,
   loadRulesFromDisk,
   loadWatchdogConfigFromDisk,
   releaseLease,
   releaseLeasesForIssue,
   resolveActionSkills,
   resolveRuleStorePaths,
+  shortenLease,
   updateRuleOnDisk,
 } from "./ruleStore.ts";
 import {
@@ -1406,5 +1414,185 @@ action:
     expect(updatedOk.scheduleRestart).toBeDefined();
     updatedOk.scheduleRestart?.();
     expect(restartedLabel).toBe("com.wjsource.t3code-server");
+  });
+
+  it("preserves a short grace lease across restart interruption and enforces issue-wide lease locks", () => {
+    const base = makeTempBase();
+    const paths = resolveRuleStorePaths(base);
+    ensureRuleStoreDirs(paths);
+
+    const t0 = 1_000_000;
+    acquireLease(
+      paths,
+      {
+        ruleId: "local-review",
+        issueKey: "LAB-516",
+        runId: "run-old",
+        kind: "local",
+        expiresAtMs: t0 + 3_720_000,
+      },
+      t0,
+    );
+
+    // Issue-wide check blocks any other rule for LAB-516 while local-review holds a lease.
+    expect(hasActiveLeaseForIssue(paths, "LAB-516", t0 + 1_000)).toBe(true);
+    expect(hasActiveLeaseForIssue(paths, "LAB-999", t0 + 1_000)).toBe(false);
+
+    // Wrong runId cannot shorten another run's lease.
+    shortenLease(
+      paths,
+      "local-review",
+      "LAB-516",
+      "run-other",
+      t0 + 10_000,
+      RESTART_LEASE_GRACE_MS,
+    );
+    expect(
+      hasActiveLease(paths, "local-review", "LAB-516", t0 + RESTART_LEASE_GRACE_MS + 60_000),
+    ).toBe(true);
+
+    // Shutdown interruption shortens the owning run's lease to a grace cooldown instead of deleting it.
+    shortenLease(paths, "local-review", "LAB-516", "run-old", t0 + 10_000, RESTART_LEASE_GRACE_MS);
+    expect(
+      hasActiveLease(paths, "local-review", "LAB-516", t0 + 10_000 + RESTART_LEASE_GRACE_MS - 1),
+    ).toBe(true);
+    expect(hasActiveLeaseForIssue(paths, "LAB-516", t0 + 10_000 + RESTART_LEASE_GRACE_MS - 1)).toBe(
+      true,
+    );
+    // Once the grace window expires, the lease clears so the issue can resume cleanly.
+    expect(
+      hasActiveLease(paths, "local-review", "LAB-516", t0 + 10_000 + RESTART_LEASE_GRACE_MS + 1),
+    ).toBe(false);
+    expect(hasActiveLeaseForIssue(paths, "LAB-516", t0 + 10_000 + RESTART_LEASE_GRACE_MS + 1)).toBe(
+      false,
+    );
+  });
+
+  it("blocks duplicate dispatch on !running, preserves remote leases on status-label churn, and rejects stale webhooks", () => {
+    const localReviewRule = {
+      id: "local-review",
+      name: "Local Review",
+      enabled: true,
+      trigger: {
+        source: "linear" as const,
+        events: ["label_added", "reconcile"],
+        when: {
+          state: ["Todo", "In Progress"],
+          has_labels: ["!review"],
+          not_labels: ["!accepted"],
+        },
+      },
+      action: {
+        type: "thread" as const,
+        provider: "devin-acp",
+        model: "swe-2-1-medium",
+        workspace: "readonly_repo" as const,
+        prompt_file: "local-review.md",
+      },
+    };
+    const scriptRule = {
+      id: "route-review",
+      name: "Route Review",
+      enabled: true,
+      trigger: { source: "linear" as const, events: ["reconcile"] },
+      action: { type: "script" as const, script: "review_auto_merge" as const },
+    };
+    const humanAssistRule = {
+      id: "human-decision-assist",
+      name: "Human Decision Assist",
+      enabled: true,
+      trigger: { source: "linear" as const, events: ["status_changed"] },
+      action: {
+        type: "thread" as const,
+        provider: "devin-acp",
+        model: "swe-2-1-medium",
+        workspace: "readonly_repo" as const,
+        prompt_file: "human-assist.md",
+      },
+    };
+
+    const runningIssue = {
+      id: "issue-516",
+      identifier: "LAB-516",
+      title: "M2 path assets",
+      description: "",
+      url: "https://linear.app/wenjingai/issue/LAB-516",
+      teamKey: "LAB",
+      stateName: "In Progress",
+      stateType: "started",
+      labels: ["!review", "!running"],
+    };
+
+    expect(shouldSkipForRunningLabel(localReviewRule, runningIssue)).toBe(true);
+    expect(shouldSkipForRunningLabel(scriptRule, runningIssue)).toBe(false);
+    expect(shouldSkipForRunningLabel(humanAssistRule, runningIssue)).toBe(false);
+    expect(
+      shouldSkipForRunningLabel(localReviewRule, { ...runningIssue, labels: ["!review"] }),
+    ).toBe(false);
+
+    // Adding !running or removing !finished while !running is present must NOT wipe remote leases.
+    expect(
+      shouldReleaseRemoteLeasesOnEvent({
+        source: "linear",
+        eventType: "label_added",
+        idempotencyKey: "k1",
+        issue: { ...runningIssue, addedLabel: "!running" },
+        rawPayload: {},
+      }),
+    ).toBe(false);
+    expect(
+      shouldReleaseRemoteLeasesOnEvent({
+        source: "linear",
+        eventType: "label_removed",
+        idempotencyKey: "k2",
+        issue: runningIssue,
+        rawPayload: {},
+      }),
+    ).toBe(false);
+
+    // Stage transition after !running is removed, or terminal state, DOES release remote leases.
+    expect(
+      shouldReleaseRemoteLeasesOnEvent({
+        source: "linear",
+        eventType: "label_added",
+        idempotencyKey: "k3",
+        issue: { ...runningIssue, labels: ["!review", "!finished"], addedLabel: "!review" },
+        rawPayload: {},
+      }),
+    ).toBe(true);
+    expect(
+      shouldReleaseRemoteLeasesOnEvent({
+        source: "linear",
+        eventType: "label_removed",
+        idempotencyKey: "k4",
+        issue: { ...runningIssue, labels: ["!implement"] },
+        rawPayload: {},
+      }),
+    ).toBe(true);
+    expect(
+      shouldReleaseRemoteLeasesOnEvent({
+        source: "linear",
+        eventType: "status_changed",
+        idempotencyKey: "k5",
+        issue: { ...runningIssue, stateName: "Blocked" },
+        rawPayload: {},
+      }),
+    ).toBe(true);
+
+    // Stale delayed webhook where !review was already swapped back to !implement or !running was added.
+    expect(
+      isLinearRuleStillApplicable(
+        localReviewRule,
+        { ...runningIssue, labels: ["!implement"] },
+        false,
+      ),
+    ).toBe(false);
+    expect(isLinearRuleStillApplicable(localReviewRule, runningIssue, false)).toBe(false);
+    expect(
+      isLinearRuleStillApplicable(localReviewRule, { ...runningIssue, labels: ["!review"] }, true),
+    ).toBe(false);
+    expect(
+      isLinearRuleStillApplicable(localReviewRule, { ...runningIssue, labels: ["!review"] }, false),
+    ).toBe(true);
   });
 });

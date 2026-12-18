@@ -531,6 +531,18 @@ export const hasActiveLease = (
   return key in readActiveLeases(paths, nowMs);
 };
 
+export const hasActiveLeaseForIssue = (
+  paths: RuleStorePaths,
+  issueKey: string,
+  nowMs: number,
+): boolean => {
+  const active = readActiveLeases(paths, nowMs);
+  for (const entry of Object.values(active)) {
+    if (entry.issueKey === issueKey) return true;
+  }
+  return false;
+};
+
 export const acquireLease = (
   paths: RuleStorePaths,
   entry: Omit<ReceiverLeaseEntry, "key">,
@@ -539,6 +551,27 @@ export const acquireLease = (
   const active = readActiveLeases(paths, nowMs);
   const key = `${entry.ruleId}:${entry.issueKey}`;
   active[key] = { ...entry, key };
+  writeLeasesAtomic(paths, active);
+};
+
+export const shortenLease = (
+  paths: RuleStorePaths,
+  ruleId: string,
+  issueKey: string,
+  runId: string,
+  nowMs: number,
+  graceMs: number,
+): void => {
+  const active = readActiveLeases(paths, nowMs);
+  const key = `${ruleId}:${issueKey}`;
+  const current = active[key];
+  if (!current || current.runId !== runId) return;
+  const targetExpiry = Math.min(current.expiresAtMs, nowMs + Math.max(0, graceMs));
+  if (targetExpiry <= nowMs) {
+    delete active[key];
+  } else {
+    active[key] = { ...current, expiresAtMs: targetExpiry };
+  }
   writeLeasesAtomic(paths, active);
 };
 
