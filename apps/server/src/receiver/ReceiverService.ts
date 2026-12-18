@@ -1198,6 +1198,13 @@ const make = Effect.gen(function* () {
       for (const rule of rules) {
         if (rule.trigger.when?.added_label) continue;
         if (
+          rule.trigger.events &&
+          rule.trigger.events.length > 0 &&
+          rule.trigger.events.every((ev) => ev === "comment_created")
+        ) {
+          continue;
+        }
+        if (
           !matchRule(
             {
               ...rule,

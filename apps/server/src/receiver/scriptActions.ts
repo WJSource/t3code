@@ -393,6 +393,67 @@ else:
         s.send_message(msg)
 `;
 
+const DOTMAIL_WEBHOOK_PYTHON = `
+import json, os, sys, urllib.request
+
+payload = json.load(sys.stdin)
+token = os.environ.get("DOTMAIL_WEBHOOK_TOKEN", "")
+body = json.dumps({
+    "token": token,
+    "to": payload["to"],
+    "subject": payload["subject"],
+    "body": payload["body"],
+}).encode("utf-8")
+
+proxy = payload.get("proxy") or ""
+handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
+opener = urllib.request.build_opener(*handlers)
+req = urllib.request.Request(
+    payload["url"],
+    data=body,
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with opener.open(req, timeout=15) as resp:
+    text = resp.read().decode("utf-8", "replace").strip()
+    if resp.status >= 400 or text.lower() == "unauthorized":
+        sys.stderr.write(f"http={resp.status} body={text[:120]}\\n")
+        sys.exit(1)
+`;
+
+const execPythonAsync = (
+  script: string,
+  stdinJson: string,
+  extraEnv: Readonly<Record<string, string>>,
+  timeoutMs = 18_000,
+): Promise<{ readonly ok: boolean; readonly error?: string }> =>
+  new Promise((resolve) => {
+    const pythonBin = NodeFS.existsSync("/opt/homebrew/bin/python3")
+      ? "/opt/homebrew/bin/python3"
+      : "/usr/bin/python3";
+    const child = NodeChildProcess.execFile(
+      pythonBin,
+      ["-I", "-c", script],
+      {
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          ...extraEnv,
+        },
+        timeout: timeoutMs,
+        encoding: "utf8",
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({ ok: true });
+          return;
+        }
+        const errText = (stderr || stdout || err.message).trim().slice(0, 240);
+        resolve({ ok: false, error: errText });
+      },
+    );
+    child.stdin?.end(stdinJson);
+  });
+
 const sendDotmailSmtp = (params: {
   readonly host: string;
   readonly port: number;
@@ -401,12 +462,10 @@ const sendDotmailSmtp = (params: {
   readonly to: string;
   readonly subject: string;
   readonly body: string;
-}): { readonly ok: boolean; readonly error?: string } => {
-  const pythonBin = NodeFS.existsSync("/opt/homebrew/bin/python3")
-    ? "/opt/homebrew/bin/python3"
-    : "/usr/bin/python3";
-  const proc = NodeChildProcess.spawnSync(pythonBin, ["-I", "-c", DOTMAIL_SMTP_PYTHON], {
-    input: JSON.stringify({
+}): Promise<{ readonly ok: boolean; readonly error?: string }> =>
+  execPythonAsync(
+    DOTMAIL_SMTP_PYTHON,
+    JSON.stringify({
       host: params.host,
       port: params.port,
       user: params.user,
@@ -414,19 +473,40 @@ const sendDotmailSmtp = (params: {
       subject: params.subject,
       body: params.body,
     }),
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
-      DOTMAIL_SMTP_PASS: params.pass,
-    },
-    encoding: "utf8",
-    timeout: 15_000,
-  });
-  if (proc.status === 0) {
-    return { ok: true };
-  }
-  const errText = (proc.stderr || proc.stdout || `rc=${proc.status ?? -1}`).trim().slice(0, 240);
-  return { ok: false, error: errText };
+    { DOTMAIL_SMTP_PASS: params.pass },
+    15_000,
+  );
+
+const resolveKeychainGeneric = (service: string, account: string): string | null => {
+  if (!NodeFS.existsSync("/usr/bin/security")) return null;
+  const proc = NodeChildProcess.spawnSync(
+    "/usr/bin/security",
+    ["find-generic-password", "-s", service, "-a", account, "-w"],
+    { encoding: "utf8", timeout: 2000 },
+  );
+  return proc.status === 0 && proc.stdout.trim() ? proc.stdout.trim() : null;
 };
+
+const sendDotmailWebhook = (params: {
+  readonly url: string;
+  readonly token: string;
+  readonly proxy?: string;
+  readonly to: string;
+  readonly subject: string;
+  readonly body: string;
+}): Promise<{ readonly ok: boolean; readonly error?: string }> =>
+  execPythonAsync(
+    DOTMAIL_WEBHOOK_PYTHON,
+    JSON.stringify({
+      url: params.url,
+      proxy: params.proxy ?? "",
+      to: params.to,
+      subject: params.subject,
+      body: params.body,
+    }),
+    { DOTMAIL_WEBHOOK_TOKEN: params.token },
+    18_000,
+  );
 
 export interface GitLabMrRef {
   readonly projectPath: string;
@@ -1665,16 +1745,41 @@ export const executeScriptAction = async (
       const smtpPort = secrets.dotmail_smtp_port ?? 465;
       const smtpUser = secrets.dotmail_smtp_user?.trim() || "source2728@gmail.com";
       const dotmailTo = secrets.dotmail_to?.trim() || "source2728@dotmail.com";
+      const { subject, body } = buildDotmailMessage({ issue: effectiveIssue, comments });
+
+      const webhookUrl =
+        secrets.dotmail_webhook_url?.trim() ||
+        resolveKeychainGeneric("t3code-dotmail-webhook-url", smtpUser);
+      if (webhookUrl) {
+        const webhookToken =
+          secrets.dotmail_webhook_token?.trim() ||
+          resolveKeychainGeneric("t3code-dotmail-webhook-token", smtpUser) ||
+          "";
+        const proxyUrl = secrets.dotmail_proxy_url?.trim() || "http://127.0.0.1:7890";
+        const sent = await sendDotmailWebhook({
+          url: webhookUrl,
+          token: webhookToken,
+          proxy: proxyUrl,
+          to: dotmailTo,
+          subject,
+          body,
+        });
+        if (sent.ok) {
+          recordDingTalkDedupe(dedupeFile, check.dedupeKey, nowIso);
+          return { ok: true, summary: `dotmail_sent_webhook:${check.dedupeKey}` };
+        }
+        return { ok: false, summary: `dotmail_webhook_error:${sent.error ?? "unknown"}` };
+      }
+
       const smtpPass = resolveDotmailSmtpPassword(secrets, smtpUser);
       if (!smtpPass) {
         return {
           ok: false,
-          summary: `missing_dotmail_smtp_pass (set Keychain service=t3code-dotmail-smtp account=${smtpUser} or DOTMAIL_SMTP_PASS)`,
+          summary: `missing_dotmail_smtp_pass (set Keychain service=t3code-dotmail-webhook-url or t3code-dotmail-smtp for ${smtpUser})`,
         };
       }
 
-      const { subject, body } = buildDotmailMessage({ issue: effectiveIssue, comments });
-      const sent = sendDotmailSmtp({
+      const sent = await sendDotmailSmtp({
         host: smtpHost,
         port: smtpPort,
         user: smtpUser,

@@ -26,6 +26,9 @@ export interface ReceiverSecrets {
   readonly dingtalk_webhook_url?: string;
   readonly gitlab_token?: string;
   readonly dotmail_to?: string;
+  readonly dotmail_webhook_url?: string;
+  readonly dotmail_webhook_token?: string;
+  readonly dotmail_proxy_url?: string;
   readonly dotmail_smtp_host?: string;
   readonly dotmail_smtp_port?: number;
   readonly dotmail_smtp_user?: string;
@@ -199,6 +202,13 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
   const dingtalkWebhookUrl = process.env.DINGTALK_WEBHOOK_URL ?? fromFile.dingtalk_webhook_url;
   const gitlabToken = process.env.GITLAB_TOKEN ?? fromFile.gitlab_token ?? legacyGitlabToken;
   const dotmailTo = process.env.DOTMAIL_TO ?? fromFile.dotmail_to;
+  const dotmailWebhookUrl = process.env.DOTMAIL_WEBHOOK_URL ?? fromFile.dotmail_webhook_url;
+  const dotmailWebhookToken = process.env.DOTMAIL_WEBHOOK_TOKEN ?? fromFile.dotmail_webhook_token;
+  const dotmailProxyUrl =
+    process.env.DOTMAIL_PROXY_URL ??
+    fromFile.dotmail_proxy_url ??
+    process.env.HTTPS_PROXY ??
+    process.env.https_proxy;
   const dotmailSmtpHost = process.env.DOTMAIL_SMTP_HOST ?? fromFile.dotmail_smtp_host;
   const rawDotmailPort = process.env.DOTMAIL_SMTP_PORT
     ? Number(process.env.DOTMAIL_SMTP_PORT)
@@ -218,6 +228,9 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
     ...(dingtalkWebhookUrl !== undefined ? { dingtalk_webhook_url: dingtalkWebhookUrl } : {}),
     ...(gitlabToken !== undefined ? { gitlab_token: gitlabToken } : {}),
     ...(dotmailTo !== undefined ? { dotmail_to: dotmailTo } : {}),
+    ...(dotmailWebhookUrl !== undefined ? { dotmail_webhook_url: dotmailWebhookUrl } : {}),
+    ...(dotmailWebhookToken !== undefined ? { dotmail_webhook_token: dotmailWebhookToken } : {}),
+    ...(dotmailProxyUrl !== undefined ? { dotmail_proxy_url: dotmailProxyUrl } : {}),
     ...(dotmailSmtpHost !== undefined ? { dotmail_smtp_host: dotmailSmtpHost } : {}),
     ...(dotmailSmtpPort !== undefined ? { dotmail_smtp_port: dotmailSmtpPort } : {}),
     ...(dotmailSmtpUser !== undefined ? { dotmail_smtp_user: dotmailSmtpUser } : {}),
