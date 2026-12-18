@@ -157,6 +157,13 @@ const EMPTY_LEDGER: HandoffLedgerData = {
   issues: {},
 };
 
+const MR_URL_PATTERN = /https?:\/\/[^\s)]+\/merge_requests\/\d+/u;
+
+const hasMentionedMr = (info: LinearIssueWithComments): boolean => {
+  if (MR_URL_PATTERN.test(info.issue.description)) return true;
+  return info.comments.some((c) => MR_URL_PATTERN.test(c.body));
+};
+
 const EMPTY_ISSUE_ENTRY: IssueLedgerEntry = {
   reworkCount: 0,
   createdSubtasks: {},
@@ -416,6 +423,31 @@ export class HandoffStateMachineEngine {
     try {
       const moved = await this.deps.moveUnblockedDownstream(linearAuth, info.issue.id);
       unlockedDownstream = moved.length;
+      if (moved.length > 0) {
+        const routing = loadDelegateRoutingConfig(this.automationsDir);
+        for (const movedKey of moved) {
+          const downstreamInfo = await this.deps.fetchIssue(linearAuth, movedKey).catch(() => null);
+          if (!downstreamInfo || downstreamInfo.archived) continue;
+          const existingStage = downstreamInfo.issue.labels.find((l) =>
+            (DELIVER_STAGE_ALL_LABELS as ReadonlyArray<string>).includes(l),
+          ) as HandoffStage | undefined;
+          const stageForRouting: HandoffStage =
+            existingStage ?? resolveInitialStageFromLabels(downstreamInfo.issue.labels);
+          const delegateId = resolveDelegateId(
+            routing,
+            downstreamInfo.issue.labels,
+            stageForRouting,
+          );
+          if (!existingStage || delegateId) {
+            await this.deps
+              .updateIssue(linearAuth, downstreamInfo.issue.id, {
+                ...(!existingStage ? { addLabels: [stageForRouting] } : {}),
+                ...(delegateId ? { delegateId } : {}),
+              })
+              .catch(() => false);
+          }
+        }
+      }
     } catch {
       // Non-fatal: downstream unlock can be retried by reconcile.
     }
@@ -837,7 +869,7 @@ export class HandoffStateMachineEngine {
       } else if (handoff.stage === "!review") {
         if (handoff.outcome === "approved") {
           nextEntry = { ...nextEntry, reworkCount: 0 };
-          const hasMr = (handoff.payload.mrs?.length ?? 0) > 0;
+          const hasMr = (handoff.payload.mrs?.length ?? 0) > 0 || hasMentionedMr(info);
           const mustHumanAccept =
             requiresManualAcceptance(info.issue) &&
             !info.issue.labels.includes("!accepted") &&

@@ -710,4 +710,82 @@ describe("Concurrency & progression upgrades", () => {
     expect(resolveTodoWatermark(6, "10")).toBe(10);
     expect(resolveTodoWatermark(6, "0")).toBe(0);
   });
+
+  it("runs review merge when MR URL is mentioned in comments even if payload.mrs is omitted, and assigns delegateId to unlocked downstream issues", async () => {
+    const dir = makeTempDir();
+    const updatedIssues: Array<{
+      readonly id: string;
+      readonly stateName?: string;
+      readonly addLabels?: ReadonlyArray<string>;
+      readonly delegateId?: string | null;
+    }> = [];
+    let mergeCalls = 0;
+
+    const deps: Partial<HandoffEngineDeps> = {
+      fetchIssue: async (_auth, ref) => {
+        if (ref === "LAB-519") {
+          return makeIssueInfo({
+            id: "issue-lab-519",
+            identifier: "LAB-519",
+            labels: ["!game-feature", "!implement", "!milestone-auto"],
+          });
+        }
+        const info = makeIssueInfo({
+          id: "issue-lab-517",
+          identifier: "LAB-517",
+          labels: ["!game-feature", "!review", "!milestone-auto"],
+        });
+        return {
+          ...info,
+          comments: [
+            {
+              id: "c-mr",
+              body: "MR: http://192.168.0.11/autoai/three-wave-td/merge_requests/28",
+              createdAt: "2026-12-18T16:00:00Z",
+              authorName: "AutoDev",
+            },
+          ],
+        };
+      },
+      updateIssue: async (_auth, id, ops) => {
+        updatedIssues.push({
+          id,
+          ...(ops.stateName ? { stateName: ops.stateName } : {}),
+          ...(ops.addLabels ? { addLabels: ops.addLabels } : {}),
+          ...(ops.delegateId !== undefined ? { delegateId: ops.delegateId } : {}),
+        });
+        return true;
+      },
+      commentIssue: async () => true,
+      runReviewMerge: async () => {
+        mergeCalls += 1;
+        return { ok: true, summary: "MR #28 merged" };
+      },
+      moveUnblockedDownstream: async () => ["LAB-519"],
+      checkParentReadyForAcceptance: async () => ({ ready: false, reason: "not_ready" }),
+      notifyDingTalk: async () => undefined,
+    };
+
+    const engine = new HandoffStateMachineEngine({ automationsDir: dir, deps });
+    const res = await engine.submitHandoff({
+      rawHandoff: {
+        schema_version: "1.0",
+        handoff_id: "uuid-review-comment-mr-1",
+        issue_key: "LAB-517",
+        stage: "!review",
+        session_id: "sess-rev-1",
+        outcome: "approved",
+        summary: "Approve without explicit payload.mrs",
+        payload: {},
+      },
+      linearAuth: "lin_test",
+      gitlabToken: "gl_test",
+      writeComment: true,
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.action).toBe("review_merged_done");
+    expect(mergeCalls).toBe(1);
+    expect(updatedIssues.some((u) => u.id === "issue-lab-519" && Boolean(u.delegateId))).toBe(true);
+  });
 });
