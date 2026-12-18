@@ -66,6 +66,7 @@ import {
   extractDotNotifyHumanMessage,
   extractGitLabMrRefs,
   hasLatestReviewApproval,
+  isHandoffStageCompleted,
   isMilestoneParentIssue,
   isTimedOutDeliveryAlreadyCompleted,
   nextMilestoneTag,
@@ -1616,6 +1617,53 @@ action:
     ).toBe(false);
     expect(
       isLinearRuleStillApplicable(localReviewRule, { ...runningIssue, labels: ["!review"] }, false),
+    ).toBe(true);
+  });
+
+  it("does not stop running agents in handoffWatcher before the stage label actually switches away", () => {
+    // While !implement is still on the issue (even if an MR comment was just posted),
+    // live handoffWatcher must keep waiting so the agent can finish swapping !implement -> !review.
+    expect(
+      isHandoffStageCompleted("delegate-implement-art", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!game-asset", "!implement", "!running"],
+      }),
+    ).toBe(false);
+    expect(
+      isHandoffStageCompleted("delegate-implement-art", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!game-asset", "!review", "!finished"],
+      }),
+    ).toBe(true);
+    expect(
+      isHandoffStageCompleted("delegate-plan", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!plan", "!running"],
+      }),
+    ).toBe(false);
+    expect(
+      isHandoffStageCompleted("delegate-plan", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!implement"],
+      }),
+    ).toBe(true);
+    expect(
+      isHandoffStageCompleted("local-review", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!review", "!running"],
+      }),
+    ).toBe(false);
+    expect(
+      isHandoffStageCompleted("local-review", {
+        stateName: "Done",
+        stateType: "completed",
+        labels: ["!review"],
+      }),
     ).toBe(true);
   });
 });

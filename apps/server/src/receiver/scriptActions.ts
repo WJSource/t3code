@@ -1635,6 +1635,44 @@ export const markPersistentHumanDecisionAssist = (
   recordDingTalkDedupe(dedupeFile, `${issueKey}:Blocked:assist`, timestampIso);
 };
 
+/**
+ * Live handoff check used by `handoffWatcher` while the agent thread is still running.
+ * Only treats the run as handed off once the stage label has actually transitioned away
+ * (or the issue reached a terminal/Blocked state) — never stops an agent merely because
+ * it posted an MR/plan/review comment before swapping labels.
+ */
+export const isHandoffStageCompleted = (
+  ruleId: string,
+  latest: {
+    readonly stateName: string;
+    readonly stateType: string;
+    readonly labels: ReadonlyArray<string>;
+  },
+): boolean => {
+  if (ruleId === "human-decision-assist") {
+    return latest.stateName !== "Blocked";
+  }
+  if (latest.stateType === "completed" || latest.stateType === "canceled") {
+    return true;
+  }
+  if (latest.stateName === "Blocked") {
+    return true;
+  }
+  if (ruleId === "local-review") {
+    return !latest.labels.includes("!review");
+  }
+  if (ruleId === "delegate-plan") {
+    return !latest.labels.includes("!plan");
+  }
+  if (ruleId === "delegate-implement" || ruleId === "delegate-implement-art") {
+    return !latest.labels.includes("!implement");
+  }
+  if (ruleId === "delegate-triage") {
+    return !latest.labels.includes("!triage");
+  }
+  return false;
+};
+
 export const isTimedOutDeliveryAlreadyCompleted = (
   ruleId: string,
   startedAtIso: string,

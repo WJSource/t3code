@@ -86,6 +86,7 @@ import {
   forwardToRemoteTarget,
   hasLatestReviewApproval,
   hasPersistentHumanDecisionAssist,
+  isHandoffStageCompleted,
   isTimedOutDeliveryAlreadyCompleted,
   markPersistentHumanDecisionAssist,
   parentIntegrationBranchName,
@@ -1206,11 +1207,10 @@ const make = Effect.gen(function* () {
               }).pipe(Effect.orElseSucceed(() => null));
               if (
                 latest &&
-                isTimedOutDeliveryAlreadyCompleted(rule.id, startedAt, {
+                isHandoffStageCompleted(rule.id, {
                   stateName: latest.issue.stateName,
                   stateType: latest.issue.stateType,
                   labels: latest.issue.labels,
-                  comments: latest.comments,
                 })
               ) {
                 earlyHandedOff = true;
@@ -1273,6 +1273,19 @@ const make = Effect.gen(function* () {
             ) {
               succeeded = true;
               recoveredAfterTimeout = true;
+              if (
+                (rule.id === "delegate-implement" || rule.id === "delegate-implement-art") &&
+                latest.issue.labels.includes("!implement")
+              ) {
+                yield* Effect.tryPromise({
+                  try: () =>
+                    updateLinearIssueLabels(linearAuth, event.issue!.id, {
+                      add: ["!review"],
+                      remove: ["!implement"],
+                    }),
+                  catch: (cause) => new ReceiverOperationError({ cause }),
+                }).pipe(Effect.ignore);
+              }
             }
           }
         }
@@ -1283,11 +1296,13 @@ const make = Effect.gen(function* () {
         ...queuedRecord,
         threadId: launched.threadId,
         status: succeeded ? "completed" : "failed",
-        summary: recoveredAfterTimeout
-          ? `Timed out after ${action.timeout_s ?? 600}s (recovered: delivery already completed in Linear)`
-          : waited.timedOut
-            ? `Timed out after ${action.timeout_s ?? 600}s`
-            : `Run ended with status=${waited.run?.status ?? "unknown"}`,
+        summary: earlyHandedOff
+          ? "Handoff completed in Linear"
+          : recoveredAfterTimeout
+            ? `Timed out after ${action.timeout_s ?? 600}s (recovered: delivery already completed in Linear)`
+            : waited.timedOut
+              ? `Timed out after ${action.timeout_s ?? 600}s`
+              : `Run ended with status=${waited.run?.status ?? "unknown"}`,
         finishedAt,
       };
       appendRunRecord(storePaths, finishedRecord);
