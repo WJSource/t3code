@@ -1184,33 +1184,55 @@ export const runReviewAutoMerge = async (
     return { ok: false, summary: "missing_gitlab_token" };
   }
 
-  const mergedLabels: Array<string> = [];
+  type GitlabMrMeta = {
+    readonly iid: number;
+    readonly state: string;
+    readonly title: string;
+    readonly sha?: string;
+    readonly web_url?: string;
+  };
+  const fetchedByProject = new Map<
+    string,
+    Array<{ readonly mrRef: (typeof mrRefs)[number]; readonly mr: GitlabMrMeta }>
+  >();
   for (const mrRef of mrRefs) {
     const encodedProject = encodeURIComponent(mrRef.projectPath);
-    const mrRes = await gitlabApiFetch<{
-      readonly iid: number;
-      readonly state: string;
-      readonly title: string;
-      readonly sha?: string;
-      readonly web_url?: string;
-    }>(gitlabBase, gitlabToken, `/projects/${encodedProject}/merge_requests/${mrRef.iid}`);
+    const mrRes = await gitlabApiFetch<GitlabMrMeta>(
+      gitlabBase,
+      gitlabToken,
+      `/projects/${encodedProject}/merge_requests/${mrRef.iid}`,
+    );
     if (!mrRes.ok || !mrRes.data) {
       return {
         ok: false,
         summary: `gitlab_mr_fetch_failed:${mrRef.projectPath}!${mrRef.iid}:HTTP_${mrRes.status}`,
       };
     }
-    const mr = mrRes.data;
-    if (mr.state === "merged") {
-      mergedLabels.push(`${mrRef.projectPath}!${mrRef.iid}`);
+    const list = fetchedByProject.get(mrRef.projectPath) ?? [];
+    list.push({ mrRef, mr: mrRes.data });
+    fetchedByProject.set(mrRef.projectPath, list);
+  }
+
+  const mergedLabels: Array<string> = [];
+  for (const [projectPath, entries] of fetchedByProject.entries()) {
+    const mergedEntry = entries.find((e) => e.mr.state === "merged");
+    if (mergedEntry) {
+      mergedLabels.push(`${projectPath}!${mergedEntry.mrRef.iid}`);
       continue;
     }
-    if (mr.state !== "opened") {
+    const openedEntries = entries
+      .filter((e) => e.mr.state === "opened")
+      .sort((a, b) => b.mrRef.iid - a.mrRef.iid);
+    const activeEntry = openedEntries[0];
+    if (!activeEntry) {
+      const latestEntry = [...entries].sort((a, b) => b.mrRef.iid - a.mrRef.iid)[0]!;
       return {
         ok: true,
-        summary: `skipped:mr_state_${mr.state}:${mrRef.projectPath}!${mrRef.iid}`,
+        summary: `skipped:mr_state_${latestEntry.mr.state}:${projectPath}!${latestEntry.mrRef.iid}`,
       };
     }
+    const { mrRef, mr } = activeEntry;
+    const encodedProject = encodeURIComponent(mrRef.projectPath);
 
     if (mr.sha) {
       const pipeRes = await gitlabApiFetch<
