@@ -1128,6 +1128,10 @@ export class HandoffStateMachineEngine {
       event.source === "linear" &&
       event.eventType === "label_added" &&
       event.issue?.addedLabel === "!review-gate";
+    const isReviewGateAcceptedSnapshot =
+      event.source === "linear" &&
+      Boolean(event.issue?.labels.includes("!review-gate")) &&
+      Boolean(event.issue?.labels.includes("!accepted"));
     const isGitLabTerminalPipeline =
       event.source === "gitlab" &&
       event.gitlab?.eventKind === "pipeline" &&
@@ -1140,6 +1144,7 @@ export class HandoffStateMachineEngine {
     if (
       (isAcceptedAdded ||
         isReviewGateManualRetrigger ||
+        isReviewGateAcceptedSnapshot ||
         isGitLabTerminalPipeline ||
         isGitLabReviewReadyNote) &&
       event.issue
@@ -1160,7 +1165,12 @@ export class HandoffStateMachineEngine {
 
         const ledger = loadHandoffLedger(this.ledgerFile);
         const entry = this.readIssueEntry(ledger, issueKey);
-        if (!entry.pendingReview && !isAcceptedAdded && !isReviewGateManualRetrigger) {
+        if (
+          !entry.pendingReview &&
+          !isAcceptedAdded &&
+          !isReviewGateManualRetrigger &&
+          !isReviewGateAcceptedSnapshot
+        ) {
           return null;
         }
 

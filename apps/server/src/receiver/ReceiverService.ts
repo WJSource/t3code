@@ -1519,7 +1519,7 @@ const make = Effect.gen(function* () {
       const secrets = loadSecretsFromDisk(storePaths);
       const linearAuth = event.linearAuth ?? secrets.linear_api_key;
       if (linearAuth) {
-        yield* Effect.tryPromise({
+        const handoffRes = yield* Effect.tryPromise({
           try: () =>
             handoffEngine.handleAsyncEvent({
               event,
@@ -1531,7 +1531,25 @@ const make = Effect.gen(function* () {
               reposConfig: loadReposConfigFromDisk(storePaths),
             }),
           catch: (cause) => new ReceiverOperationError({ cause }),
-        }).pipe(Effect.ignore);
+        }).pipe(
+          Effect.tapError((err) =>
+            Effect.logWarning("handoffEngine.handleAsyncEvent failed", {
+              source: event.source,
+              eventType: event.eventType,
+              issue: event.issue?.identifier,
+              error: String(err.cause),
+            }),
+          ),
+          Effect.orElseSucceed(() => null),
+        );
+        if (handoffRes) {
+          yield* Effect.logInfo("handoffEngine.handleAsyncEvent completed", {
+            issue: handoffRes.issueKey,
+            action: handoffRes.action,
+            ok: handoffRes.ok,
+            summary: handoffRes.summary,
+          });
+        }
       }
 
       if (shouldReleaseRemoteLeasesOnEvent(event)) {
@@ -1594,6 +1612,38 @@ const make = Effect.gen(function* () {
         issue,
         rawPayload: { reconcile: true },
       };
+      if (issue.labels.includes("!review-gate") && issue.labels.includes("!accepted")) {
+        const handoffRes = yield* Effect.tryPromise({
+          try: () =>
+            handoffEngine.handleAsyncEvent({
+              event: synthEvent,
+              linearAuth: secrets.linear_api_key!,
+              ...(secrets.gitlab_token ? { gitlabToken: secrets.gitlab_token } : {}),
+              ...(secrets.dingtalk_webhook_url
+                ? { dingtalkWebhookUrl: secrets.dingtalk_webhook_url }
+                : {}),
+              reposConfig: loadReposConfigFromDisk(storePaths),
+            }),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(
+          Effect.tapError((err) =>
+            Effect.logWarning("reconcile handoffEngine failed", {
+              issue: issue.identifier,
+              error: String(err.cause),
+            }),
+          ),
+          Effect.orElseSucceed(() => null),
+        );
+        if (handoffRes?.ok) {
+          dispatched += 1;
+          yield* Effect.logInfo("reconcile handoffEngine completed", {
+            issue: issue.identifier,
+            action: handoffRes.action,
+            summary: handoffRes.summary,
+          });
+          continue;
+        }
+      }
       for (const rule of rules) {
         if (rule.trigger.when?.added_label) continue;
         if (
@@ -1830,6 +1880,9 @@ const make = Effect.gen(function* () {
         const secrets = loadSecretsFromDisk(storePaths);
         const sig = headers["linear-signature"];
         if (!verifyLinearSignature(rawBody, sig, secrets.linear_webhook_secret)) {
+          yield* Effect.logWarning("Linear webhook rejected: invalid signature", {
+            delivery: headers["linear-delivery"],
+          });
           return { status: 401, body: { error: "invalid_linear_signature" } };
         }
         const parsedOpt = yield* decodeJsonRecord(rawBody);
@@ -1838,6 +1891,16 @@ const make = Effect.gen(function* () {
         }
         const now = yield* Clock.currentTimeMillis;
         const events = normalizeLinearWebhook(parsedOpt.value, headers["linear-delivery"], now);
+        yield* Effect.logInfo("Linear webhook received", {
+          delivery: headers["linear-delivery"],
+          type: String(parsedOpt.value.type ?? ""),
+          action: String(parsedOpt.value.action ?? ""),
+          events: events.map((e) => ({
+            eventType: e.eventType,
+            issue: e.issue?.identifier,
+            addedLabel: e.issue?.addedLabel,
+          })),
+        });
         const runs = yield* dispatchEvents(events);
         return {
           status: 202,
