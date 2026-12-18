@@ -1397,6 +1397,40 @@ export const resolveLinearAgentAuthHeader = async (
   return opts.fallbackAuth;
 };
 
+export const createLinearAgentSessionOnIssue = async (
+  authHeader: string,
+  params: {
+    readonly issueId: string;
+    readonly externalLink?: string | null;
+  },
+): Promise<string | null> => {
+  const input: Record<string, unknown> = {
+    issueId: params.issueId,
+    ...(params.externalLink ? { externalLink: params.externalLink } : {}),
+  };
+  const data = await graphql<{
+    readonly agentSessionCreateOnIssue: {
+      readonly success: boolean;
+      readonly agentSession?: { readonly id: string } | null;
+    };
+  }>(
+    authHeader,
+    `
+      mutation CreateAgentSessionOnIssue($input: AgentSessionCreateOnIssue!) {
+        agentSessionCreateOnIssue(input: $input) {
+          success
+          agentSession {
+            id
+          }
+        }
+      }
+    `,
+    { input },
+  );
+  if (!data.agentSessionCreateOnIssue.success) return null;
+  return data.agentSessionCreateOnIssue.agentSession?.id ?? null;
+};
+
 export const emitLinearAgentActivity = async (
   authHeader: string,
   params: {

@@ -38,6 +38,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { resolveHeadlessConnectionString } from "../startupAccess.ts";
 import {
   commentOnLinearIssue,
+  createLinearAgentSessionOnIssue,
   emitLinearAgentActivity,
   resolveLinearAgentAuthHeader,
   fetchLinearIssue,
@@ -367,6 +368,8 @@ const make = Effect.gen(function* () {
   const inFlightIssueRules = new Set<string>();
   const inFlightIssues = new Set<string>();
   const activeAgentSessions = new Map<string, string>();
+  const selfCreatedAgentSessions = new Map<string, number>();
+  const SELF_CREATED_SESSION_TTL_MS = 10 * 60 * 1000;
   const scheduleLastRun = new Map<string, number>();
   let runningCount = 0;
 
@@ -606,10 +609,18 @@ const make = Effect.gen(function* () {
     if (!linearAuth) return;
 
     const issueKeyUpper = params.event.issue.identifier.toUpperCase();
-    const agentSessionId = params.event.agentSession?.id ?? activeAgentSessions.get(issueKeyUpper);
+    const threadUrl = params.threadId
+      ? resolveThreadUrlForEvent(params.event, params.threadId)
+      : null;
+    const hasAgentOAuth = Boolean(
+      secrets.linear_agent_token?.trim() ||
+      (secrets.linear_agent_client_id?.trim() && secrets.linear_agent_client_secret?.trim()),
+    );
+    let agentSessionId = params.event.agentSession?.id ?? activeAgentSessions.get(issueKeyUpper);
+    let preResolvedAgentAuth: string | undefined;
 
-    if (agentSessionId) {
-      const agentAuth = yield* Effect.tryPromise({
+    if (!agentSessionId && params.status === "running" && hasAgentOAuth) {
+      preResolvedAgentAuth = yield* Effect.tryPromise({
         try: () =>
           resolveLinearAgentAuthHeader({
             ...(secrets.linear_agent_client_id ? { clientId: secrets.linear_agent_client_id } : {}),
@@ -617,19 +628,71 @@ const make = Effect.gen(function* () {
               ? { clientSecret: secrets.linear_agent_client_secret }
               : {}),
             ...(secrets.linear_agent_token ? { staticToken: secrets.linear_agent_token } : {}),
-            fallbackAuth: linearAuth,
           }),
         catch: (cause) => new ReceiverOperationError({ cause }),
-      }).pipe(Effect.orElseSucceed(() => linearAuth));
+      }).pipe(Effect.orElseSucceed(() => undefined));
+
+      if (preResolvedAgentAuth) {
+        const authForCreate = preResolvedAgentAuth;
+        const createdSessionId = yield* Effect.tryPromise({
+          try: () =>
+            createLinearAgentSessionOnIssue(authForCreate, {
+              issueId: params.event.issue!.id || params.event.issue!.identifier,
+              externalLink: threadUrl,
+            }),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(
+          Effect.tapError((err) =>
+            Effect.logWarning("createLinearAgentSessionOnIssue failed", {
+              issue: issueKeyUpper,
+              ruleId: params.ruleId,
+              error: String(err.cause),
+            }),
+          ),
+          Effect.orElseSucceed(() => null),
+        );
+        if (createdSessionId) {
+          const nowMs = yield* Clock.currentTimeMillis;
+          for (const [id, ts] of selfCreatedAgentSessions) {
+            if (nowMs - ts > SELF_CREATED_SESSION_TTL_MS) {
+              selfCreatedAgentSessions.delete(id);
+            }
+          }
+          selfCreatedAgentSessions.set(createdSessionId, nowMs);
+          activeAgentSessions.set(issueKeyUpper, createdSessionId);
+          agentSessionId = createdSessionId;
+          yield* Effect.logInfo("proactively created Linear AgentSession", {
+            issue: issueKeyUpper,
+            ruleId: params.ruleId,
+            agentSessionId: createdSessionId,
+          });
+        }
+      }
+    }
+
+    if (agentSessionId) {
+      const agentAuth =
+        preResolvedAgentAuth ??
+        (yield* Effect.tryPromise({
+          try: () =>
+            resolveLinearAgentAuthHeader({
+              ...(secrets.linear_agent_client_id
+                ? { clientId: secrets.linear_agent_client_id }
+                : {}),
+              ...(secrets.linear_agent_client_secret
+                ? { clientSecret: secrets.linear_agent_client_secret }
+                : {}),
+              ...(secrets.linear_agent_token ? { staticToken: secrets.linear_agent_token } : {}),
+              fallbackAuth: linearAuth,
+            }),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(Effect.orElseSucceed(() => linearAuth)));
       const activityType =
         params.status === "running"
           ? "action"
           : params.status === "completed"
             ? "response"
             : "error";
-      const threadUrl = params.threadId
-        ? resolveThreadUrlForEvent(params.event, params.threadId)
-        : null;
       const baseBody =
         params.status === "running"
           ? `本地执行中 (${params.runnerLabel}${params.model ? ` · ${params.model}` : ""})`
@@ -666,9 +729,6 @@ const make = Effect.gen(function* () {
       Number.isFinite(startMs) && Number.isFinite(endMs)
         ? Math.max(0, Math.round((endMs - startMs) / 1000))
         : undefined;
-    const threadUrl = params.threadId
-      ? resolveThreadUrlForEvent(params.event, params.threadId)
-      : null;
     const body = buildLinearRunStatusComment({
       status: params.status,
       ruleId: params.ruleId,
@@ -1605,6 +1665,18 @@ const make = Effect.gen(function* () {
     for (const event of events) {
       const secrets = loadSecretsFromDisk(storePaths);
       const linearAuth = event.linearAuth ?? secrets.linear_api_key;
+      if (
+        event.source === "linear" &&
+        event.eventType === "agent_session_created" &&
+        event.agentSession?.id &&
+        selfCreatedAgentSessions.has(event.agentSession.id)
+      ) {
+        yield* Effect.logInfo("ignoring self-created Linear AgentSessionEvent", {
+          issue: event.issue?.identifier,
+          agentSessionId: event.agentSession.id,
+        });
+        continue;
+      }
       if (
         event.source === "linear" &&
         (event.eventType === "agent_session_created" ||
