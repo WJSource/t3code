@@ -163,23 +163,12 @@ export const saveHandoffLedger = (filePath: string, data: HandoffLedgerData): vo
 
 export const DEFAULT_DELEGATE_ROUTING_CONFIG: DelegateRoutingConfig = {
   agents: {
-    "codex-local": "1acae9ea-1117-4931-ab73-3bba158491ac",
     "codex-art": "8fd4f815-f5a8-4e4e-94eb-f9cc680e2567",
     codex: "dfccfed3-474b-44aa-a22f-5c1e350421d8",
     build: "c70ea53e-a141-454d-929b-16d211c4b207",
     "github-copilot": "68439e1f-3719-4a68-98ba-1536489b439a",
   },
-  default_agent: "codex-local",
-  routes: [
-    { deliver_type: "!game-asset", stage: "!implement", agent: "codex-art" },
-    { deliver_type: "!game-feature", stage: "!implement", agent: "codex-local" },
-    { deliver_type: "!bug-fix", stage: "!implement", agent: "codex-local" },
-    { stage: "!plan", agent: "codex-local" },
-    { stage: "!implement", agent: "codex-local" },
-    { stage: "!review", agent: "codex-local" },
-    { stage: "!triage", agent: "codex-local" },
-    { stage: "!accept", agent: "codex-local" },
-  ],
+  routes: [{ deliver_type: "!game-asset", stage: "!implement", agent: "codex-art" }],
 };
 
 export const saveDelegateRoutingConfig = (
@@ -215,15 +204,9 @@ export const loadDelegateRoutingConfig = (automationsDir: string): DelegateRouti
       filePath.endsWith(".json") ? JSON.parse(raw) : YAML.parse(raw)
     ) as Partial<DelegateRoutingConfig> | null;
     return {
-      agents: parsed?.agents ?? DEFAULT_DELEGATE_ROUTING_CONFIG.agents,
-      ...(parsed?.default_agent
-        ? { default_agent: parsed.default_agent }
-        : DEFAULT_DELEGATE_ROUTING_CONFIG.default_agent
-          ? { default_agent: DEFAULT_DELEGATE_ROUTING_CONFIG.default_agent }
-          : {}),
-      routes: Array.isArray(parsed?.routes)
-        ? parsed.routes
-        : DEFAULT_DELEGATE_ROUTING_CONFIG.routes,
+      agents: parsed?.agents ?? {},
+      ...(parsed?.default_agent ? { default_agent: parsed.default_agent } : {}),
+      routes: Array.isArray(parsed?.routes) ? parsed.routes : [],
     };
   } catch {
     return DEFAULT_DELEGATE_ROUTING_CONFIG;
@@ -244,20 +227,20 @@ export const resolveDelegateId = (
   // Exact (deliver_type + stage) match first
   for (const r of routing.routes) {
     if (r.deliver_type && r.stage && labelSet.has(r.deliver_type) && r.stage === stage) {
-      return routing.agents[r.agent] ?? r.agent;
+      return routing.agents[r.agent];
     }
   }
   // Stage-only or deliver_type-only match
   for (const r of routing.routes) {
     if (r.deliver_type && !r.stage && labelSet.has(r.deliver_type)) {
-      return routing.agents[r.agent] ?? r.agent;
+      return routing.agents[r.agent];
     }
     if (!r.deliver_type && r.stage === stage) {
-      return routing.agents[r.agent] ?? r.agent;
+      return routing.agents[r.agent];
     }
   }
   if (routing.default_agent) {
-    return routing.agents[routing.default_agent] ?? routing.default_agent;
+    return routing.agents[routing.default_agent];
   }
   return undefined;
 };
