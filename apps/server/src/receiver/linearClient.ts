@@ -41,6 +41,7 @@ interface RawIssueNode {
   readonly title: string;
   readonly description?: string | null;
   readonly url: string;
+  readonly updatedAt?: string | null;
   readonly archivedAt?: string | null;
   readonly state?: { readonly id?: string; readonly name: string; readonly type: string } | null;
   readonly team?: {
@@ -87,6 +88,7 @@ const toNormalizedIssue = (raw: RawIssueNode): NormalizedIssue => ({
   ...(raw.parent?.identifier ? { parentIdentifier: raw.parent.identifier } : {}),
   ...(raw.project?.id !== undefined ? { projectId: raw.project.id } : {}),
   ...(raw.project?.name ? { projectName: raw.project.name } : {}),
+  ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
 });
 
 export interface LinearIssueWithComments {
@@ -117,6 +119,7 @@ export const fetchLinearIssue = async (
           title
           description
           url
+          updatedAt
           archivedAt
           state {
             id
@@ -517,6 +520,7 @@ export const listRecentActiveLinearIssues = async (
             title
             description
             url
+            updatedAt
             archivedAt
             state {
               id
@@ -625,6 +629,7 @@ export const isParentReadyForAcceptance = async (
             title
             description
             url
+            updatedAt
             archivedAt
             parent {
               id

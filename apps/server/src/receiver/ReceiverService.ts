@@ -59,6 +59,7 @@ import {
   loadReposConfigFromDisk,
   loadRulesFromDisk,
   loadSecretsFromDisk,
+  readActiveLeases,
   readPromptFile,
   readRecentRuns,
   releaseLease,
@@ -81,6 +82,8 @@ import {
   markPersistentHumanDecisionAssist,
   parentIntegrationBranchName,
   runAssetGuardSync,
+  runLinearHealthWatchdog,
+  shouldRunWatchdogTick,
 } from "./scriptActions.ts";
 import { resolveSlackBridgeConfig, runSlackAgentBridgeLoop } from "./SlackAgentBridge.ts";
 import {
@@ -107,6 +110,11 @@ const resolveMaxConcurrency = (): number => {
 
 const isReconcilerDisabled = (): boolean => {
   const raw = (process.env.T3_RECEIVER_DISABLE_RECONCILER ?? "").trim().toLowerCase();
+  return raw === "1" || raw === "true" || raw === "yes";
+};
+
+const isWatchdogDisabled = (): boolean => {
+  const raw = (process.env.T3_RECEIVER_WATCHDOG_DISABLED ?? "").trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
 };
 
@@ -269,6 +277,13 @@ const make = Effect.gen(function* () {
       return false;
     }
     return entry.count >= 2;
+  };
+
+  const clearReconcileIdemForIssue = (issueKey: string): void => {
+    const needle = `:reconcile:${issueKey}:`;
+    for (const key of seenIdem.keys()) {
+      if (key.includes(needle)) seenIdem.delete(key);
+    }
   };
 
   const checkOrRecordIdem = (key: string, runId: string, now: number): string | null => {
@@ -1272,6 +1287,48 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const runWatchdogTick = Effect.fn("ReceiverService.runWatchdogTick")(function* () {
+    if (isWatchdogDisabled()) return;
+    const secrets = loadSecretsFromDisk(storePaths);
+    if (!secrets.linear_api_key) return;
+    const now = yield* Clock.currentTimeMillis;
+    const stateFile = NodePath.join(storePaths.automationsDir, "watchdog-state.json");
+    const due = shouldRunWatchdogTick(now, stateFile);
+    if (!due) return;
+
+    const runningKeys = new Set<string>(inFlightIssues);
+    for (const lease of Object.values(readActiveLeases(storePaths, now))) {
+      if (lease.issueKey) runningKeys.add(lease.issueKey);
+    }
+
+    const res = yield* Effect.tryPromise({
+      try: () =>
+        runLinearHealthWatchdog({
+          secrets,
+          runningIssueKeys: runningKeys,
+          mode: due.mode,
+          ...(due.mode === "heartbeat" ? { slotKey: due.slotKey, slotLabel: due.slotLabel } : {}),
+          stateFile,
+          slackThreadsFile: NodePath.join(storePaths.automationsDir, "slack-threads.json"),
+          nowMs: now,
+        }),
+      catch: (cause) => new ReceiverOperationError({ cause }),
+    }).pipe(
+      Effect.catch((err) => {
+        return Effect.logWarning("Linear health watchdog tick failed", { cause: err.cause }).pipe(
+          Effect.as(null),
+        );
+      }),
+    );
+
+    if (res && res.reconcileIssueKeys.length > 0) {
+      for (const issueKey of res.reconcileIssueKeys) {
+        clearReconcileIdemForIssue(issueKey);
+      }
+      yield* reconcileLinearOnce().pipe(Effect.ignore);
+    }
+  });
+
   return ReceiverService.of({
     health: Effect.fn("ReceiverService.health")(() =>
       Effect.sync(() => {
@@ -1486,7 +1543,10 @@ const make = Effect.gen(function* () {
     startBackgroundLoops: Effect.fn("ReceiverService.startBackgroundLoops")(function* () {
       const tick = reconcilerDisabled
         ? runScheduleTick()
-        : reconcileLinearOnce().pipe(Effect.andThen(runScheduleTick()));
+        : reconcileLinearOnce().pipe(
+            Effect.andThen(runScheduleTick()),
+            Effect.andThen(runWatchdogTick()),
+          );
       yield* tick.pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Receiver background reconcile tick failed", { cause }),

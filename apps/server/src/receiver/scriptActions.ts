@@ -11,8 +11,10 @@ import {
   findExistingMilestoneIssue,
   findProjectMilestoneId,
   isParentReadyForAcceptance,
+  listRecentActiveLinearIssues,
   moveUnblockedDownstreamToTodo,
   setLinearIssueState,
+  updateLinearIssueLabels,
   updateLinearIssueStateAndLabels,
 } from "./linearClient.ts";
 import { resolveRepoForText } from "./matcher.ts";
@@ -1733,6 +1735,405 @@ export const ensureGitLabParentIntegrationMr = async (
   };
 };
 
+export const WATCHDOG_HEARTBEAT_HOURS = [9, 14, 19, 23] as const;
+export const WATCHDOG_INTERVAL_MS = 30 * 60 * 1000;
+const WATCHDOG_GHOST_RUNNING_MS = 30 * 60 * 1000;
+const WATCHDOG_STALE_TODO_MS = 30 * 60 * 1000;
+const WATCHDOG_STALLED_PROGRESS_MS = 2 * 60 * 60 * 1000;
+const WATCHDOG_BLOCKED_WAITING_MS = 30 * 60 * 1000;
+const WATCHDOG_AUTO_HEAL_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+const WATCHDOG_ANOMALY_COOLDOWN_MS = 4 * 60 * 60 * 1000;
+
+const LOCAL_DISPATCH_STAGE_LABELS = new Set(["!plan", "!implement", "!triage", "!review"]);
+
+export interface WatchdogState {
+  lastWatchdogAtMs?: number;
+  heartbeatSlots: Record<string, string>;
+  anomalyNotifiedAt: Record<string, number>;
+  autoHealAt: Record<string, number>;
+}
+
+export interface WatchdogHealthReport {
+  readonly counts: {
+    readonly runningLocal: number;
+    readonly todo: number;
+    readonly inProgress: number;
+    readonly inReview: number;
+    readonly blocked: number;
+    readonly totalActive: number;
+  };
+  readonly ghostRunning: ReadonlyArray<NormalizedIssue>;
+  readonly staleTodo: ReadonlyArray<NormalizedIssue>;
+  readonly stalledProgress: ReadonlyArray<NormalizedIssue>;
+  readonly blockedWaiting: ReadonlyArray<NormalizedIssue>;
+}
+
+export interface WatchdogRunResult extends ScriptActionResult {
+  readonly sentSlack: boolean;
+  readonly healed: ReadonlyArray<string>;
+  readonly reconcileIssueKeys: ReadonlyArray<string>;
+}
+
+const readWatchdogState = (stateFile: string | undefined): WatchdogState => {
+  const empty: WatchdogState = {
+    heartbeatSlots: {},
+    anomalyNotifiedAt: {},
+    autoHealAt: {},
+  };
+  if (!stateFile || !NodeFS.existsSync(stateFile)) return empty;
+  try {
+    const parsed = JSON.parse(NodeFS.readFileSync(stateFile, "utf8")) as Partial<WatchdogState>;
+    return {
+      ...(typeof parsed.lastWatchdogAtMs === "number"
+        ? { lastWatchdogAtMs: parsed.lastWatchdogAtMs }
+        : {}),
+      heartbeatSlots:
+        parsed.heartbeatSlots && typeof parsed.heartbeatSlots === "object"
+          ? { ...parsed.heartbeatSlots }
+          : {},
+      anomalyNotifiedAt:
+        parsed.anomalyNotifiedAt && typeof parsed.anomalyNotifiedAt === "object"
+          ? { ...parsed.anomalyNotifiedAt }
+          : {},
+      autoHealAt:
+        parsed.autoHealAt && typeof parsed.autoHealAt === "object" ? { ...parsed.autoHealAt } : {},
+    };
+  } catch {
+    return empty;
+  }
+};
+
+const writeWatchdogState = (
+  stateFile: string | undefined,
+  state: WatchdogState,
+  nowMs: number,
+): void => {
+  if (!stateFile) return;
+  try {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const prunedAnomalies: Record<string, number> = {};
+    for (const [k, ts] of Object.entries(state.anomalyNotifiedAt)) {
+      if (nowMs - ts < dayMs) prunedAnomalies[k] = ts;
+    }
+    const prunedHeals: Record<string, number> = {};
+    for (const [k, ts] of Object.entries(state.autoHealAt)) {
+      if (nowMs - ts < dayMs) prunedHeals[k] = ts;
+    }
+    const slotEntries = Object.entries(state.heartbeatSlots).slice(-40);
+    const prunedState: WatchdogState = {
+      ...(state.lastWatchdogAtMs !== undefined ? { lastWatchdogAtMs: state.lastWatchdogAtMs } : {}),
+      heartbeatSlots: Object.fromEntries(slotEntries),
+      anomalyNotifiedAt: prunedAnomalies,
+      autoHealAt: prunedHeals,
+    };
+    NodeFS.mkdirSync(NodePath.dirname(stateFile), { recursive: true });
+    const tmpPath = `${stateFile}.tmp.${process.pid}`;
+    NodeFS.writeFileSync(tmpPath, `${JSON.stringify(prunedState, null, 2)}\n`, "utf8");
+    NodeFS.renameSync(tmpPath, stateFile);
+  } catch {
+    // Non-fatal state write error.
+  }
+};
+
+export const resolveDueHeartbeatSlot = (
+  nowMs: number,
+  state: Pick<WatchdogState, "heartbeatSlots">,
+  hours: ReadonlyArray<number> = WATCHDOG_HEARTBEAT_HOURS,
+): { readonly slotKey: string; readonly label: string } | null => {
+  // oxlint-disable-next-line effecttsgo/global-date -- local wall-clock hour resolution for daily heartbeat slots
+  const date = new Date(nowMs);
+  const hour = date.getHours();
+  const minute = date.getMinutes();
+  if (!hours.includes(hour) || minute > 20) return null;
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const dd = String(date.getDate()).padStart(2, "0");
+  const hh = String(hour).padStart(2, "0");
+  const slotKey = `${yyyy}-${mm}-${dd}:${hh}`;
+  if (state.heartbeatSlots[slotKey]) return null;
+  return { slotKey, label: `${hh}:00` };
+};
+
+export const analyzeLinearHealth = (params: {
+  readonly issues: ReadonlyArray<NormalizedIssue>;
+  readonly runningIssueKeys: ReadonlySet<string>;
+  readonly nowMs: number;
+  readonly ghostRunningThresholdMs?: number;
+  readonly staleTodoThresholdMs?: number;
+  readonly stalledProgressThresholdMs?: number;
+  readonly blockedThresholdMs?: number;
+}): WatchdogHealthReport => {
+  const ghostMs = params.ghostRunningThresholdMs ?? WATCHDOG_GHOST_RUNNING_MS;
+  const staleTodoMs = params.staleTodoThresholdMs ?? WATCHDOG_STALE_TODO_MS;
+  const stalledProgressMs = params.stalledProgressThresholdMs ?? WATCHDOG_STALLED_PROGRESS_MS;
+  const blockedMs = params.blockedThresholdMs ?? WATCHDOG_BLOCKED_WAITING_MS;
+
+  let todo = 0;
+  let inProgress = 0;
+  let inReview = 0;
+  let blocked = 0;
+  const ghostRunning: NormalizedIssue[] = [];
+  const staleTodo: NormalizedIssue[] = [];
+  const stalledProgress: NormalizedIssue[] = [];
+  const blockedWaiting: NormalizedIssue[] = [];
+
+  for (const issue of params.issues) {
+    const stateLower = issue.stateName.trim().toLowerCase();
+    if (stateLower === "todo") todo += 1;
+    else if (stateLower === "in progress") inProgress += 1;
+    else if (stateLower === "in review") inReview += 1;
+    else if (stateLower === "blocked") blocked += 1;
+
+    const updatedMs = issue.updatedAt ? Date.parse(issue.updatedAt) : Number.NaN;
+    const ageMs = Number.isFinite(updatedMs) ? Math.max(0, params.nowMs - updatedMs) : 0;
+    const isRunningLocally = params.runningIssueKeys.has(issue.identifier);
+    const hasGitPermBlock = issue.labels.includes("!git-permission-denied");
+    const isParent = issue.labels.some((l) => PARENT_COORDINATION_LABELS.has(l));
+
+    const isGhost = issue.labels.includes("!running") && !isRunningLocally && ageMs >= ghostMs;
+    if (isGhost) {
+      ghostRunning.push(issue);
+      continue;
+    }
+
+    if (
+      stateLower === "todo" &&
+      !isRunningLocally &&
+      !hasGitPermBlock &&
+      issue.labels.some((l) => LOCAL_DISPATCH_STAGE_LABELS.has(l)) &&
+      ageMs >= staleTodoMs
+    ) {
+      staleTodo.push(issue);
+      continue;
+    }
+
+    if (
+      (stateLower === "in progress" || stateLower === "in review") &&
+      !isRunningLocally &&
+      !(stateLower === "in progress" && isParent) &&
+      ageMs >= stalledProgressMs
+    ) {
+      stalledProgress.push(issue);
+      continue;
+    }
+
+    if (stateLower === "blocked" && !hasGitPermBlock && ageMs >= blockedMs) {
+      blockedWaiting.push(issue);
+    }
+  }
+
+  return {
+    counts: {
+      runningLocal: params.runningIssueKeys.size,
+      todo,
+      inProgress,
+      inReview,
+      blocked,
+      totalActive: params.issues.length,
+    },
+    ghostRunning,
+    staleTodo,
+    stalledProgress,
+    blockedWaiting,
+  };
+};
+
+export const buildWatchdogSlackMessage = (params: {
+  readonly mode: "heartbeat" | "watchdog";
+  readonly slotLabel?: string;
+  readonly report: WatchdogHealthReport;
+  readonly healed: ReadonlyArray<string>;
+  readonly anomalies: ReadonlyArray<string>;
+}): { readonly title: string; readonly text: string } => {
+  const { counts } = params.report;
+  const statsLine = `运行中 ${counts.runningLocal}｜Todo ${counts.todo}｜In Progress ${counts.inProgress}｜In Review ${counts.inReview}｜Blocked ${counts.blocked}`;
+  const hasFindings = params.healed.length > 0 || params.anomalies.length > 0;
+
+  if (params.mode === "heartbeat" && !hasFindings) {
+    const label = params.slotLabel ? `（${params.slotLabel}）` : "";
+    return {
+      title: `Linear 巡检正常${label}`,
+      text: `${statsLine}\n无卡单、无幽灵锁，自动化正常推进中。`,
+    };
+  }
+
+  const title =
+    params.mode === "heartbeat"
+      ? `Linear 定时巡检发现待关注项${params.slotLabel ? `（${params.slotLabel}）` : ""}`
+      : "Linear 巡检自愈与异常提醒";
+
+  const lines: string[] = [statsLine];
+  if (params.healed.length > 0) {
+    lines.push(`• 已自动修复：${params.healed.join("；")}`);
+  }
+  for (const item of params.anomalies.slice(0, 8)) {
+    lines.push(`• ${item}`);
+  }
+  if (params.anomalies.length > 8) {
+    lines.push(`• 其余 ${params.anomalies.length - 8} 项请前往 Linear 查看`);
+  }
+  return { title, text: lines.join("\n") };
+};
+
+export const runLinearHealthWatchdog = async (params: {
+  readonly secrets: ReceiverSecrets;
+  readonly runningIssueKeys: ReadonlySet<string>;
+  readonly mode: "heartbeat" | "watchdog";
+  readonly slotKey?: string;
+  readonly slotLabel?: string;
+  readonly stateFile?: string;
+  readonly slackThreadsFile?: string;
+  readonly nowMs?: number;
+  readonly issuesOverride?: ReadonlyArray<NormalizedIssue>;
+  readonly removeRunningLabel?: (issueId: string) => Promise<void>;
+}): Promise<WatchdogRunResult> => {
+  // oxlint-disable-next-line effecttsgo/global-date -- standalone script timestamp fallback
+  const nowMs = params.nowMs ?? Date.now();
+  // oxlint-disable-next-line effecttsgo/global-date -- standalone script ISO timestamp formatting
+  const nowIso = new Date(nowMs).toISOString();
+  const linearAuth = params.secrets.linear_api_key;
+  if (!linearAuth && !params.issuesOverride) {
+    return {
+      ok: false,
+      sentSlack: false,
+      healed: [],
+      reconcileIssueKeys: [],
+      summary: "missing_linear_api_key",
+    };
+  }
+
+  const state = readWatchdogState(params.stateFile);
+  const issues = params.issuesOverride ?? (await listRecentActiveLinearIssues(linearAuth!));
+  const report = analyzeLinearHealth({
+    issues,
+    runningIssueKeys: params.runningIssueKeys,
+    nowMs,
+  });
+
+  const healed: string[] = [];
+  const reconcileIssueKeys: string[] = [];
+  const unhealedAnomalies: Array<{ readonly key: string; readonly line: string }> = [];
+
+  for (const issue of report.ghostRunning) {
+    const lastHeal = state.autoHealAt[issue.identifier] ?? 0;
+    if (nowMs - lastHeal >= WATCHDOG_AUTO_HEAL_COOLDOWN_MS) {
+      try {
+        if (params.removeRunningLabel) {
+          await params.removeRunningLabel(issue.id);
+        } else {
+          await updateLinearIssueLabels(linearAuth!, issue.id, { remove: ["!running"] });
+        }
+        state.autoHealAt[issue.identifier] = nowMs;
+        healed.push(`清除幽灵 \`!running\` 锁 ${issue.identifier}`);
+        reconcileIssueKeys.push(issue.identifier);
+        continue;
+      } catch {
+        // Fall through to anomaly report.
+      }
+    }
+    unhealedAnomalies.push({
+      key: `ghost:${issue.identifier}`,
+      line: `幽灵 \`!running\`：${issue.identifier}（${issue.stateName}）| ${issue.url}`,
+    });
+  }
+
+  for (const issue of report.staleTodo) {
+    const lastHeal = state.autoHealAt[issue.identifier] ?? 0;
+    if (nowMs - lastHeal >= WATCHDOG_AUTO_HEAL_COOLDOWN_MS) {
+      state.autoHealAt[issue.identifier] = nowMs;
+      healed.push(`补触发 Todo 滞留单 ${issue.identifier}`);
+      reconcileIssueKeys.push(issue.identifier);
+      continue;
+    }
+    unhealedAnomalies.push({
+      key: `todo:${issue.identifier}`,
+      line: `Todo 滞留：${issue.identifier}（${issue.title}）| ${issue.url}`,
+    });
+  }
+
+  for (const issue of report.stalledProgress) {
+    unhealedAnomalies.push({
+      key: `stalled:${issue.identifier}`,
+      line: `${issue.stateName} 滞留超 2h：${issue.identifier}（${issue.title}）| ${issue.url}`,
+    });
+  }
+
+  for (const issue of report.blockedWaiting) {
+    unhealedAnomalies.push({
+      key: `blocked:${issue.identifier}`,
+      line: `Blocked 待拍板：${issue.identifier}（${issue.title}）| ${issue.url}`,
+    });
+  }
+
+  const freshAnomalies =
+    params.mode === "heartbeat"
+      ? unhealedAnomalies
+      : unhealedAnomalies.filter(
+          (item) =>
+            nowMs - (state.anomalyNotifiedAt[item.key] ?? 0) >= WATCHDOG_ANOMALY_COOLDOWN_MS,
+        );
+
+  const shouldNotify =
+    params.mode === "heartbeat" || healed.length > 0 || freshAnomalies.length > 0;
+
+  let sentSlack = false;
+  if (shouldNotify) {
+    const { title, text } = buildWatchdogSlackMessage({
+      mode: params.mode,
+      ...(params.slotLabel ? { slotLabel: params.slotLabel } : {}),
+      report,
+      healed,
+      anomalies: freshAnomalies.map((a) => a.line),
+    });
+    const res = await sendSlackNotification({
+      secrets: params.secrets,
+      title,
+      text,
+      ...(params.slackThreadsFile ? { slackThreadsFile: params.slackThreadsFile } : {}),
+      nowIso,
+    });
+    sentSlack = res.ok;
+    if (res.ok) {
+      for (const item of freshAnomalies) {
+        state.anomalyNotifiedAt[item.key] = nowMs;
+      }
+      if (params.mode === "heartbeat" && params.slotKey) {
+        state.heartbeatSlots[params.slotKey] = nowIso;
+      }
+    }
+  }
+
+  state.lastWatchdogAtMs = nowMs;
+  writeWatchdogState(params.stateFile, state, nowMs);
+
+  return {
+    ok: true,
+    sentSlack,
+    healed,
+    reconcileIssueKeys,
+    summary: `${params.mode}:active=${report.counts.totalActive},healed=${healed.length},anomalies=${freshAnomalies.length},slack=${sentSlack ? "sent" : "silent"}`,
+  };
+};
+
+export const shouldRunWatchdogTick = (
+  nowMs: number,
+  stateFile: string | undefined,
+):
+  | { readonly mode: "heartbeat"; readonly slotKey: string; readonly slotLabel: string }
+  | { readonly mode: "watchdog" }
+  | null => {
+  const state = readWatchdogState(stateFile);
+  const dueSlot = resolveDueHeartbeatSlot(nowMs, state);
+  if (dueSlot) {
+    return { mode: "heartbeat", slotKey: dueSlot.slotKey, slotLabel: dueSlot.label };
+  }
+  const lastAt = state.lastWatchdogAtMs ?? 0;
+  if (nowMs - lastAt >= WATCHDOG_INTERVAL_MS) {
+    return { mode: "watchdog" };
+  }
+  return null;
+};
+
 export const executeScriptAction = async (
   action: ReceiverScriptAction,
   event: NormalizedEvent,
@@ -2147,6 +2548,29 @@ export const executeScriptAction = async (
         recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
       }
       return { ok: sent, summary: sent ? "dot_dingtalk_sent" : "dingtalk_http_error" };
+    }
+
+    case "linear_health_watchdog": {
+      const mode =
+        event.eventType === "heartbeat" || event.rawPayload.mode === "heartbeat"
+          ? "heartbeat"
+          : "watchdog";
+      const runningKeys = new Set<string>(
+        Array.isArray(event.rawPayload.runningIssueKeys)
+          ? event.rawPayload.runningIssueKeys.filter((k): k is string => typeof k === "string")
+          : [],
+      );
+      return runLinearHealthWatchdog({
+        secrets,
+        runningIssueKeys: runningKeys,
+        mode,
+        ...(options?.slackThreadsFile ? { slackThreadsFile: options.slackThreadsFile } : {}),
+        ...(options?.dedupeFile
+          ? {
+              stateFile: NodePath.join(NodePath.dirname(options.dedupeFile), "watchdog-state.json"),
+            }
+          : {}),
+      });
     }
 
     case "custom": {

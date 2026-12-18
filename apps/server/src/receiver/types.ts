@@ -36,6 +36,7 @@ export type ReceiverScriptName =
   | "dingtalk_notify"
   | "dotmail_forward"
   | "dot_dingtalk_bridge"
+  | "linear_health_watchdog"
   | "asset_guard"
   | "review_auto_merge"
   | "custom";
@@ -130,6 +131,7 @@ export interface NormalizedIssue {
   readonly parentIdentifier?: string;
   readonly projectId?: string;
   readonly projectName?: string;
+  readonly updatedAt?: string;
 }
 
 export interface NormalizedComment {

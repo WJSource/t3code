@@ -35,9 +35,13 @@ import {
   updateRuleOnDisk,
 } from "./ruleStore.ts";
 import {
+  analyzeLinearHealth,
   buildDingTalkNotifyMessage,
   buildDotDingTalkBridgeMessage,
   buildDotmailMessage,
+  buildWatchdogSlackMessage,
+  resolveDueHeartbeatSlot,
+  runLinearHealthWatchdog,
   buildNextMilestoneIssueSpec,
   buildT3ThreadUrl,
   countRecentRuleTimeouts,
@@ -1020,5 +1024,173 @@ action:
     expect(failureCard.title).toBe("本地执行失败：LAB-604");
     expect(failureCard.text).toContain("delegate-implement");
     expect(failureCard.text).toContain("直达失败会话日志");
+  });
+
+  it("detects ghost !running locks, stale Todo, stalled progress, and resolves 9/14/19/23 heartbeat slots", async () => {
+    const localTime = (hour: number, minute: number): number => {
+      // oxlint-disable-next-line effecttsgo/global-date -- deterministic local test timestamp
+      return new Date(2026, 11, 18, hour, minute, 0).getTime();
+    };
+    const slot9 = resolveDueHeartbeatSlot(localTime(9, 4), {
+      heartbeatSlots: {},
+    });
+    expect(slot9).toEqual({ slotKey: "2026-12-18:09", label: "09:00" });
+    expect(
+      resolveDueHeartbeatSlot(localTime(9, 10), {
+        heartbeatSlots: { "2026-12-18:09": "2026-12-18T01:04:00.000Z" },
+      }),
+    ).toBeNull();
+    expect(
+      resolveDueHeartbeatSlot(localTime(11, 0), {
+        heartbeatSlots: {},
+      }),
+    ).toBeNull();
+    expect(
+      resolveDueHeartbeatSlot(localTime(23, 5), {
+        heartbeatSlots: {},
+      }),
+    ).toEqual({ slotKey: "2026-12-18:23", label: "23:00" });
+
+    const nowMs = Date.parse("2026-12-18T10:00:00.000Z");
+    const ago = (minutes: number) => {
+      // oxlint-disable-next-line effecttsgo/global-date -- deterministic ISO fixture timestamp
+      return new Date(nowMs - minutes * 60 * 1000).toISOString();
+    };
+    const baseIssue = {
+      description: "",
+      teamKey: "LAB",
+      stateType: "started",
+    };
+
+    const issues = [
+      {
+        ...baseIssue,
+        id: "id-live",
+        identifier: "LAB-701",
+        title: "正常执行中",
+        url: "https://linear.app/wenjingai/issue/LAB-701",
+        stateName: "In Progress",
+        labels: ["!implement", "!running"],
+        updatedAt: ago(90),
+      },
+      {
+        ...baseIssue,
+        id: "id-ghost",
+        identifier: "LAB-702",
+        title: "进程崩溃残留锁",
+        url: "https://linear.app/wenjingai/issue/LAB-702",
+        stateName: "In Progress",
+        labels: ["!implement", "!running"],
+        updatedAt: ago(45),
+      },
+      {
+        ...baseIssue,
+        id: "id-todo",
+        identifier: "LAB-703",
+        title: "漏领 Todo 单",
+        url: "https://linear.app/wenjingai/issue/LAB-703",
+        stateName: "Todo",
+        stateType: "unstarted",
+        labels: ["!plan"],
+        updatedAt: ago(40),
+      },
+      {
+        ...baseIssue,
+        id: "id-parent",
+        identifier: "LAB-704",
+        title: "父单等待子单",
+        url: "https://linear.app/wenjingai/issue/LAB-704",
+        stateName: "In Progress",
+        labels: ["!gameplay"],
+        updatedAt: ago(300),
+      },
+      {
+        ...baseIssue,
+        id: "id-stalled",
+        identifier: "LAB-705",
+        title: "子单滞留超时",
+        url: "https://linear.app/wenjingai/issue/LAB-705",
+        stateName: "In Progress",
+        labels: ["!implement", "!finished"],
+        updatedAt: ago(180),
+      },
+      {
+        ...baseIssue,
+        id: "id-blocked",
+        identifier: "LAB-706",
+        title: "阻塞待拍板",
+        url: "https://linear.app/wenjingai/issue/LAB-706",
+        stateName: "Blocked",
+        labels: ["!implement"],
+        updatedAt: ago(50),
+      },
+    ];
+
+    const report = analyzeLinearHealth({
+      issues,
+      runningIssueKeys: new Set(["LAB-701"]),
+      nowMs,
+    });
+    expect(report.counts.runningLocal).toBe(1);
+    expect(report.ghostRunning.map((i) => i.identifier)).toEqual(["LAB-702"]);
+    expect(report.staleTodo.map((i) => i.identifier)).toEqual(["LAB-703"]);
+    expect(report.stalledProgress.map((i) => i.identifier)).toEqual(["LAB-705"]);
+    expect(report.blockedWaiting.map((i) => i.identifier)).toEqual(["LAB-706"]);
+
+    const cleanHeartbeat = buildWatchdogSlackMessage({
+      mode: "heartbeat",
+      slotLabel: "09:00",
+      report: {
+        counts: {
+          runningLocal: 1,
+          todo: 2,
+          inProgress: 3,
+          inReview: 0,
+          blocked: 0,
+          totalActive: 6,
+        },
+        ghostRunning: [],
+        staleTodo: [],
+        stalledProgress: [],
+        blockedWaiting: [],
+      },
+      healed: [],
+      anomalies: [],
+    });
+    expect(cleanHeartbeat.title).toBe("Linear 巡检正常（09:00）");
+    expect(cleanHeartbeat.text).toContain(
+      "运行中 1｜Todo 2｜In Progress 3｜In Review 0｜Blocked 0",
+    );
+
+    const dir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-watchdog-test-"));
+    tmpDirs.push(dir);
+    const removedIds: string[] = [];
+    const healRes = await runLinearHealthWatchdog({
+      secrets: {},
+      runningIssueKeys: new Set(["LAB-701"]),
+      mode: "watchdog",
+      stateFile: NodePath.join(dir, "watchdog-state.json"),
+      nowMs,
+      issuesOverride: issues.slice(0, 3),
+      removeRunningLabel: async (issueId) => {
+        removedIds.push(issueId);
+      },
+    });
+    expect(healRes.ok).toBe(true);
+    expect(removedIds).toEqual(["id-ghost"]);
+    expect(healRes.reconcileIssueKeys).toEqual(["LAB-702", "LAB-703"]);
+    expect(healRes.healed.length).toBe(2);
+
+    const silentRes = await runLinearHealthWatchdog({
+      secrets: {},
+      runningIssueKeys: new Set(["LAB-701"]),
+      mode: "watchdog",
+      stateFile: NodePath.join(dir, "watchdog-state-clean.json"),
+      nowMs,
+      issuesOverride: [issues[0]!],
+    });
+    expect(silentRes.ok).toBe(true);
+    expect(silentRes.sentSlack).toBe(false);
+    expect(silentRes.summary).toContain("slack=silent");
   });
 });
