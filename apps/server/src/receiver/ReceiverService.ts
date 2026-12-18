@@ -39,6 +39,7 @@ import { resolveHeadlessConnectionString } from "../startupAccess.ts";
 import {
   commentOnLinearIssue,
   emitLinearAgentActivity,
+  resolveLinearAgentAuthHeader,
   fetchLinearIssue,
   hasBlockedGitPermissionIssues,
   isParentReadyForAcceptance,
@@ -588,12 +589,18 @@ const make = Effect.gen(function* () {
     const agentSessionId = params.event.agentSession?.id ?? activeAgentSessions.get(issueKeyUpper);
 
     if (agentSessionId) {
-      const rawAgentToken = secrets.linear_agent_token?.trim();
-      const agentAuth = rawAgentToken
-        ? rawAgentToken.startsWith("Bearer ")
-          ? rawAgentToken
-          : `Bearer ${rawAgentToken}`
-        : linearAuth;
+      const agentAuth = yield* Effect.tryPromise({
+        try: () =>
+          resolveLinearAgentAuthHeader({
+            ...(secrets.linear_agent_client_id ? { clientId: secrets.linear_agent_client_id } : {}),
+            ...(secrets.linear_agent_client_secret
+              ? { clientSecret: secrets.linear_agent_client_secret }
+              : {}),
+            ...(secrets.linear_agent_token ? { staticToken: secrets.linear_agent_token } : {}),
+            fallbackAuth: linearAuth,
+          }),
+        catch: (cause) => new ReceiverOperationError({ cause }),
+      }).pipe(Effect.orElseSucceed(() => linearAuth));
       const activityType =
         params.status === "running"
           ? "action"
@@ -608,40 +615,29 @@ const make = Effect.gen(function* () {
           ? `本地执行中 (${params.runnerLabel}${params.model ? ` · ${params.model}` : ""})`
           : (params.summary ?? `本地执行状态：${params.status}`);
       const activityBody = threadUrl ? `${baseBody}\n\n[查看会话日志](${threadUrl})` : baseBody;
-      yield* Effect.tryPromise({
-        try: () =>
-          emitLinearAgentActivity(agentAuth, {
-            agentSessionId,
-            type: activityType,
-            body: activityBody,
-          }),
-        catch: (cause) => new ReceiverOperationError({ cause }),
-      }).pipe(
-        Effect.tapError((err) =>
-          Effect.logWarning("emitLinearAgentActivity failed", {
-            agentSessionId,
-            error: String(err.cause),
-          }),
-        ),
-        Effect.ignore,
-      );
+      if (agentAuth) {
+        yield* Effect.tryPromise({
+          try: () =>
+            emitLinearAgentActivity(agentAuth, {
+              agentSessionId,
+              type: activityType,
+              body: activityBody,
+            }),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(
+          Effect.tapError((err) =>
+            Effect.logWarning("emitLinearAgentActivity failed", {
+              agentSessionId,
+              error: String(err.cause),
+            }),
+          ),
+          Effect.ignore,
+        );
+      }
       if (params.status !== "running") {
         activeAgentSessions.delete(issueKeyUpper);
       }
       return;
-    }
-
-    if (params.syncLabels !== false && !params.event.agentSession?.id) {
-      const labelDelta =
-        params.status === "running"
-          ? { add: ["!running"], remove: ["!finished"] }
-          : params.status === "completed"
-            ? { add: ["!finished"], remove: ["!running"] }
-            : { remove: ["!running"] };
-      yield* Effect.tryPromise({
-        try: () => updateLinearIssueLabels(linearAuth, params.event.issue!.id, labelDelta),
-        catch: (cause) => new ReceiverOperationError({ cause }),
-      }).pipe(Effect.ignore);
     }
 
     const startMs = Date.parse(params.startedAt);
@@ -1553,17 +1549,28 @@ const make = Effect.gen(function* () {
       ) {
         const issueKeyUpper = event.issue.identifier.toUpperCase();
         activeAgentSessions.set(issueKeyUpper, event.agentSession.id);
-        const rawAgentToken = secrets.linear_agent_token?.trim();
-        const agentAuth = rawAgentToken
-          ? rawAgentToken.startsWith("Bearer ")
-            ? rawAgentToken
-            : `Bearer ${rawAgentToken}`
-          : linearAuth;
+        const agentAuth = yield* Effect.tryPromise({
+          try: () =>
+            resolveLinearAgentAuthHeader({
+              ...(secrets.linear_agent_client_id
+                ? { clientId: secrets.linear_agent_client_id }
+                : {}),
+              ...(secrets.linear_agent_client_secret
+                ? { clientSecret: secrets.linear_agent_client_secret }
+                : {}),
+              ...(secrets.linear_agent_token ? { staticToken: secrets.linear_agent_token } : {}),
+              ...(linearAuth ? { fallbackAuth: linearAuth } : {}),
+            }),
+          catch: (cause) => new ReceiverOperationError({ cause }),
+        }).pipe(Effect.orElseSucceed(() => linearAuth));
         yield* Effect.logInfo("acknowledging Linear AgentSessionEvent", {
           issue: issueKeyUpper,
           eventType: event.eventType,
           agentSessionId: event.agentSession.id,
-          hasAgentToken: Boolean(rawAgentToken),
+          hasAgentToken: Boolean(
+            secrets.linear_agent_token?.trim() ||
+            (secrets.linear_agent_client_id?.trim() && secrets.linear_agent_client_secret?.trim()),
+          ),
         });
         if (agentAuth) {
           yield* Effect.tryPromise({

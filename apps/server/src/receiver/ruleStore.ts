@@ -22,6 +22,8 @@ export interface ReceiverSecrets {
   readonly linear_api_key?: string;
   readonly linear_webhook_secret?: string;
   readonly linear_agent_token?: string;
+  readonly linear_agent_client_id?: string;
+  readonly linear_agent_client_secret?: string;
   readonly linear_agent_webhook_secret?: string;
   readonly gitlab_webhook_token?: string;
   readonly receiver_token?: string;
@@ -304,6 +306,9 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
   const linearApiKey = process.env.LINEAR_API_KEY ?? fromFile.linear_api_key;
   const linearWebhookSecret = process.env.LINEAR_WEBHOOK_SECRET ?? fromFile.linear_webhook_secret;
   const linearAgentToken = process.env.LINEAR_AGENT_TOKEN ?? fromFile.linear_agent_token;
+  const linearAgentClientId = process.env.LINEAR_AGENT_CLIENT_ID ?? fromFile.linear_agent_client_id;
+  const linearAgentClientSecret =
+    process.env.LINEAR_AGENT_CLIENT_SECRET ?? fromFile.linear_agent_client_secret;
   const linearAgentWebhookSecret =
     process.env.LINEAR_AGENT_WEBHOOK_SECRET ?? fromFile.linear_agent_webhook_secret;
   const gitlabWebhookToken = process.env.GITLAB_WEBHOOK_TOKEN ?? fromFile.gitlab_webhook_token;
@@ -340,6 +345,10 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
     ...(linearApiKey !== undefined ? { linear_api_key: linearApiKey } : {}),
     ...(linearWebhookSecret !== undefined ? { linear_webhook_secret: linearWebhookSecret } : {}),
     ...(linearAgentToken !== undefined ? { linear_agent_token: linearAgentToken } : {}),
+    ...(linearAgentClientId !== undefined ? { linear_agent_client_id: linearAgentClientId } : {}),
+    ...(linearAgentClientSecret !== undefined
+      ? { linear_agent_client_secret: linearAgentClientSecret }
+      : {}),
     ...(linearAgentWebhookSecret !== undefined
       ? { linear_agent_webhook_secret: linearAgentWebhookSecret }
       : {}),
@@ -374,9 +383,12 @@ export const readPromptFile = (paths: RuleStorePaths, relPath: string): string =
 
 const NON_DELIVER_TYPE_LABELS = new Set([
   "!plan",
+  "!plan-gate",
   "!implement",
   "!review",
+  "!review-gate",
   "!triage",
+  "!accept",
   "!running",
   "!finished",
   "!devin",

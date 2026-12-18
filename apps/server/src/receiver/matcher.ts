@@ -42,8 +42,19 @@ export const matchRule = (rule: ReceiverRule, event: NormalizedEvent): boolean =
     if (!matchesLegacyKey) return false;
   }
 
+  const isAgentSessionRetryOrPrompt =
+    event.source === "linear" &&
+    rule.action.type === "thread" &&
+    (event.eventType === "agent_session_created" || event.eventType === "agent_session_prompted") &&
+    Boolean(
+      trigger.events?.some((ev) =>
+        ["create", "label_added", "status_changed", "label_removed"].includes(ev),
+      ),
+    );
+
   if (
     event.source !== "legacy_job" &&
+    !isAgentSessionRetryOrPrompt &&
     trigger.events &&
     trigger.events.length > 0 &&
     !trigger.events.includes(event.eventType)

@@ -438,7 +438,7 @@ export const buildDotmailMessage = (params: {
   lines.push(
     "--- Action Rules ---",
     "1. Pure Linear coordination (labels/comments/cross-issue summary): handle directly via Linear plugin.",
-    "2. Bug-fix within frozen design/contract (no scope/design change): DO NOT wait for human approval or post `[dot:notify-human]`. Check duplicates first, then create the `!bug-fix` issue directly in `Todo` under the parent issue (`parentId`, inheriting `projectId`, `projectMilestoneId`, `!milestone-auto`) with labels `!bug-fix`, `!implement`, `!devin`, `!local-swe21` and `created-by: dot` in description; move the blocked parent back to `In Progress` without `!review` so it auto-re-enters `!review` when fixed.",
+    "2. Bug-fix within frozen design/contract (no scope/design change): DO NOT wait for human approval or post `[dot:notify-human]`. Check duplicates first, then create the `!bug-fix` issue directly in `Todo` under the parent issue (`parentId`, inheriting `projectId`, `projectMilestoneId`, `!milestone-auto`) with labels `!bug-fix`, `!implement` and `created-by: dot` in description; move the blocked parent back to `In Progress` without `!review` so it auto-re-enters `!accept` when fixed.",
     "3. New scope, design change, or non-bug-fix work: check duplicates first, then create a linked issue in Backlog (never Todo) with repo alias, delivery label, acceptance criteria, source issue key, and `created-by: dot` in description.",
     "4. Needs human decision, acceptance, or Backlog approval (for item 3 only): reply to me AND post a short Linear comment on this issue starting with `[dot:notify-human]` (triggers Slack #研发总控台 alert).",
   );
@@ -984,7 +984,7 @@ export const buildNextMilestoneIssueSpec = (params: {
     description,
     marker,
     stateName: "Todo",
-    labelNames: ["!gameplay", "!devin", "!plan"],
+    labelNames: ["!gameplay", "!plan"],
   };
 };
 
@@ -1101,7 +1101,7 @@ export const runMilestoneAdvance = async (
   await commentOnLinearIssue(
     linearAuth,
     issue.id,
-    `【里程碑自动推进】${detected.milestone} 已验收通过（\`!accepted\`），已自动创建下一里程碑父单 [${created.identifier}](${created.url})（\`Todo\`，\`!gameplay\` + \`!devin\`，未继承 \`!milestone-auto\`）。`,
+    `【里程碑自动推进】${detected.milestone} 已验收通过（\`!accepted\`），已自动创建下一里程碑父单 [${created.identifier}](${created.url})（\`Todo\`，\`!gameplay\` + \`!plan\`，未继承 \`!milestone-auto\`）。`,
   );
   return {
     ok: true,

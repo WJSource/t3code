@@ -937,6 +937,73 @@ export const createLinearIssueRelation = async (
   return data.issueRelationCreate.success;
 };
 
+const cachedAgentOAuthTokens = new Map<
+  string,
+  { readonly authHeader: string; readonly expiresAtMs: number }
+>();
+
+export const resolveLinearAgentAuthHeader = async (
+  opts: {
+    readonly clientId?: string;
+    readonly clientSecret?: string;
+    readonly staticToken?: string;
+    readonly fallbackAuth?: string;
+  },
+  // oxlint-disable-next-line effecttsgo/global-date -- standalone Linear OAuth token cache
+  nowMs = Date.now(),
+): Promise<string | undefined> => {
+  const clientId = opts.clientId?.trim();
+  const clientSecret = opts.clientSecret?.trim();
+  if (clientId && clientSecret) {
+    const cacheKey = `${clientId}:${clientSecret.slice(0, 8)}`;
+    const cached = cachedAgentOAuthTokens.get(cacheKey);
+    if (cached && cached.expiresAtMs - 3_600_000 > nowMs) {
+      return cached.authHeader;
+    }
+    try {
+      const form = new URLSearchParams({
+        grant_type: "client_credentials",
+        client_id: clientId,
+        client_secret: clientSecret,
+        scope: "read,write,app:assignable,app:mentionable",
+      });
+      // oxlint-disable-next-line effecttsgo/global-fetch -- standalone Linear OAuth client
+      const res = await fetch("https://api.linear.app/oauth/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          readonly access_token?: string;
+          readonly expires_in?: number;
+        };
+        if (json.access_token) {
+          const authHeader = `Bearer ${json.access_token}`;
+          const ttlSec =
+            typeof json.expires_in === "number" && json.expires_in > 0
+              ? json.expires_in
+              : 24 * 3600;
+          cachedAgentOAuthTokens.set(cacheKey, {
+            authHeader,
+            expiresAtMs: nowMs + ttlSec * 1000,
+          });
+          return authHeader;
+        }
+      }
+    } catch {
+      // Fall back to static token if OAuth refresh fails transiently.
+    }
+  }
+
+  const rawStatic = opts.staticToken?.trim();
+  if (rawStatic) {
+    return rawStatic.startsWith("Bearer ") ? rawStatic : `Bearer ${rawStatic}`;
+  }
+  return opts.fallbackAuth;
+};
+
 export const emitLinearAgentActivity = async (
   authHeader: string,
   params: {

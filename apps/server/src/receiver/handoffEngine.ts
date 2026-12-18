@@ -1133,15 +1133,16 @@ export class HandoffStateMachineEngine {
       event.gitlab?.eventKind === "note" &&
       Boolean(event.gitlab.reviewReadySha);
 
+    const asyncIssueKey = (event.issue?.identifier ?? event.gitlab?.issueKey)?.toUpperCase();
     if (
       (isAcceptedAdded ||
         isReviewGateManualRetrigger ||
         isReviewGateAcceptedSnapshot ||
         isGitLabTerminalPipeline ||
         isGitLabReviewReadyNote) &&
-      event.issue
+      asyncIssueKey
     ) {
-      const issueKey = event.issue.identifier.toUpperCase();
+      const issueKey = asyncIssueKey;
       return this.withIssueLock(issueKey, async () => {
         const info = await this.deps.fetchIssue(linearAuth, issueKey).catch(() => null);
         if (!info || info.archived) return null;
