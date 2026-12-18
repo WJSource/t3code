@@ -223,6 +223,211 @@ const recordDingTalkDedupe = (
   }
 };
 
+const DOT_NOTIFY_HUMAN_PREFIX_RE = /^\[dot:notify-human\]\s*/i;
+const DOT_CREATED_MARKER_RE = /\bcreated-by\s*:\s*dot\b/i;
+const DOTMAIL_COOLDOWN_MS = 10 * 60 * 1000;
+const DOTMAIL_SECRET_PATTERNS: ReadonlyArray<RegExp> = [
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
+  /\blin_api_[A-Za-z0-9_-]{12,}\b/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bglpat-[A-Za-z0-9_-]{12,}\b/g,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{12,}\b/g,
+  /([?&]access_token=)[A-Za-z0-9._~%-]+/gi,
+];
+
+export const sanitizeTextForDotmail = (text: string, maxLen = 1500): string => {
+  let clean = text.trim();
+  for (const re of DOTMAIL_SECRET_PATTERNS) {
+    clean = clean.replace(re, (match, prefix?: string) =>
+      (typeof prefix === "string" && prefix.startsWith("?")) ||
+      (typeof prefix === "string" && prefix.startsWith("&"))
+        ? `${prefix}[REDACTED]`
+        : "[REDACTED]",
+    );
+  }
+  if (clean.length > maxLen) {
+    return `${clean.slice(0, maxLen)}\n...(truncated)`;
+  }
+  return clean;
+};
+
+export const shouldSkipDotmailEvent = (params: {
+  readonly issue: Pick<NormalizedIssue, "identifier" | "stateName" | "description">;
+  readonly dedupeMap: Readonly<Record<string, string>>;
+  readonly nowMs: number;
+  readonly cooldownMs?: number;
+}): { readonly skip: boolean; readonly reason?: string; readonly dedupeKey: string } => {
+  const dedupeKey = `${params.issue.identifier}:${params.issue.stateName}`;
+  if (
+    DOT_CREATED_MARKER_RE.test(params.issue.description) &&
+    params.issue.stateName.trim().toLowerCase() === "backlog"
+  ) {
+    return { skip: true, reason: "skipped:dot_created_backlog", dedupeKey };
+  }
+  const cooldownMs = params.cooldownMs ?? DOTMAIL_COOLDOWN_MS;
+  const lastIso = params.dedupeMap[dedupeKey];
+  if (lastIso) {
+    const lastMs = Date.parse(lastIso);
+    if (Number.isFinite(lastMs) && params.nowMs - lastMs < cooldownMs) {
+      return { skip: true, reason: "deduped_cooldown", dedupeKey };
+    }
+  }
+  return { skip: false, dedupeKey };
+};
+
+export const buildDotmailMessage = (params: {
+  readonly issue: Pick<
+    NormalizedIssue,
+    | "identifier"
+    | "title"
+    | "description"
+    | "stateName"
+    | "teamKey"
+    | "projectName"
+    | "labels"
+    | "url"
+  >;
+  readonly comments?: ReadonlyArray<{ readonly body: string; readonly createdAt?: string }>;
+}): { readonly subject: string; readonly body: string } => {
+  const { issue } = params;
+  const titleOneLine = issue.title.replace(/\s+/g, " ").trim();
+  const subject = `[Linear-Event] ${issue.identifier} -> ${issue.stateName} | ${titleOneLine.slice(0, 80)}`;
+  const lines: Array<string> = [
+    `Issue: ${issue.identifier} - ${titleOneLine}`,
+    `State: ${issue.stateName}`,
+    `Team / Project: ${issue.teamKey || "unknown"}${issue.projectName ? ` / ${issue.projectName}` : ""}`,
+    `Labels: ${issue.labels.join(", ") || "none"}`,
+    `URL: ${issue.url}`,
+    "",
+    "--- Description ---",
+    sanitizeTextForDotmail(issue.description || "(empty)", 1500),
+  ];
+  const recentComments = (params.comments ?? []).slice(-3);
+  if (recentComments.length > 0) {
+    lines.push("", "--- Latest Comments ---");
+    for (const comment of recentComments) {
+      const stamp = comment.createdAt ? `[${comment.createdAt}] ` : "";
+      lines.push(`${stamp}${sanitizeTextForDotmail(comment.body, 400)}`);
+      lines.push("");
+    }
+  }
+  lines.push(
+    "--- Action Rules ---",
+    "1. Pure Linear coordination (labels/comments/cross-issue summary): handle directly via Linear plugin.",
+    "2. Needs code change or internal investigation: check duplicates first, then create a linked issue in Backlog (never Todo) with repo alias, delivery label, acceptance criteria, source issue key, and `created-by: dot` in description.",
+    "3. Needs human decision, acceptance, or Backlog approval: reply to me AND post a short Linear comment on this issue starting with `[dot:notify-human]` (triggers DingTalk DM).",
+  );
+  return { subject, body: lines.join("\n") };
+};
+
+export const extractDotNotifyHumanMessage = (commentBody: string): string | null => {
+  const trimmed = commentBody.trim();
+  if (!DOT_NOTIFY_HUMAN_PREFIX_RE.test(trimmed)) return null;
+  const stripped = trimmed.replace(DOT_NOTIFY_HUMAN_PREFIX_RE, "").trim();
+  return stripped.length > 0 ? stripped : "Dot 请求人工处理";
+};
+
+export const buildDotDingTalkBridgeMessage = (params: {
+  readonly issue: Pick<NormalizedIssue, "identifier" | "title" | "stateName" | "url">;
+  readonly summary: string;
+  readonly commentUrl?: string | undefined;
+}): { readonly title: string; readonly text: string } => {
+  const { issue, summary, commentUrl } = params;
+  const title = `Dot 提醒你处理：${issue.identifier}`;
+  const cleanSummary = sanitizeTextForDotmail(summary, 500);
+  const lines = [
+    `**${issue.identifier}** ${issue.title}`,
+    ...(issue.stateName ? [`状态：\`${issue.stateName}\``] : []),
+    cleanSummary,
+    `Linear 工单：[${issue.identifier}](${commentUrl || issue.url})`,
+  ];
+  return { title, text: lines.join("\n\n") };
+};
+
+const resolveDotmailSmtpPassword = (secrets: ReceiverSecrets, smtpUser: string): string | null => {
+  if (secrets.dotmail_smtp_pass?.trim()) {
+    return secrets.dotmail_smtp_pass.trim();
+  }
+  if (NodeFS.existsSync("/usr/bin/security")) {
+    const proc = NodeChildProcess.spawnSync(
+      "/usr/bin/security",
+      ["find-generic-password", "-s", "t3code-dotmail-smtp", "-a", smtpUser, "-w"],
+      { encoding: "utf8", timeout: 2000 },
+    );
+    if (proc.status === 0 && proc.stdout.trim()) {
+      return proc.stdout.trim();
+    }
+  }
+  return null;
+};
+
+const DOTMAIL_SMTP_PYTHON = `
+import json, os, smtplib, ssl, sys
+from email.message import EmailMessage
+
+payload = json.load(sys.stdin)
+pwd = os.environ.get("DOTMAIL_SMTP_PASS", "")
+if not pwd:
+    sys.stderr.write("missing DOTMAIL_SMTP_PASS\\n")
+    sys.exit(2)
+
+msg = EmailMessage()
+msg["From"] = payload["user"]
+msg["To"] = payload["to"]
+msg["Subject"] = payload["subject"]
+msg.set_content(payload["body"])
+
+host = payload["host"]
+port = int(payload["port"])
+ctx = ssl.create_default_context()
+if port == 465:
+    with smtplib.SMTP_SSL(host, port, timeout=12, context=ctx) as s:
+        s.login(payload["user"], pwd)
+        s.send_message(msg)
+else:
+    with smtplib.SMTP(host, port, timeout=12) as s:
+        s.starttls(context=ctx)
+        s.login(payload["user"], pwd)
+        s.send_message(msg)
+`;
+
+const sendDotmailSmtp = (params: {
+  readonly host: string;
+  readonly port: number;
+  readonly user: string;
+  readonly pass: string;
+  readonly to: string;
+  readonly subject: string;
+  readonly body: string;
+}): { readonly ok: boolean; readonly error?: string } => {
+  const pythonBin = NodeFS.existsSync("/opt/homebrew/bin/python3")
+    ? "/opt/homebrew/bin/python3"
+    : "/usr/bin/python3";
+  const proc = NodeChildProcess.spawnSync(pythonBin, ["-I", "-c", DOTMAIL_SMTP_PYTHON], {
+    input: JSON.stringify({
+      host: params.host,
+      port: params.port,
+      user: params.user,
+      to: params.to,
+      subject: params.subject,
+      body: params.body,
+    }),
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      DOTMAIL_SMTP_PASS: params.pass,
+    },
+    encoding: "utf8",
+    timeout: 15_000,
+  });
+  if (proc.status === 0) {
+    return { ok: true };
+  }
+  const errText = (proc.stderr || proc.stdout || `rc=${proc.status ?? -1}`).trim().slice(0, 240);
+  return { ok: false, error: errText };
+};
+
 export interface GitLabMrRef {
   readonly projectPath: string;
   readonly iid: number;
@@ -1220,6 +1425,7 @@ export const executeScriptAction = async (
   secrets: ReceiverSecrets,
   options?: {
     readonly dedupeFile?: string;
+    readonly dotmailDedupeFile?: string;
     readonly nowIso?: string;
     readonly reposConfig?: ReceiverReposConfig;
     readonly threadUrl?: string | null;
@@ -1422,6 +1628,120 @@ export const executeScriptAction = async (
         recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
       }
       return { ok: sent, summary: sent ? "dingtalk_sent" : "dingtalk_http_error" };
+    }
+
+    case "dotmail_forward": {
+      const issue = event.issue;
+      if (!issue) return { ok: false, summary: "missing issue payload" };
+
+      let effectiveIssue = issue;
+      let comments: ReadonlyArray<{ readonly body: string; readonly createdAt?: string }> = [];
+      if (linearAuth) {
+        try {
+          const full = await fetchLinearIssue(linearAuth, issue.id);
+          if (full && !full.archived) {
+            effectiveIssue = full.issue;
+            comments = full.comments;
+          }
+        } catch {
+          // Fall back to webhook payload if Linear API is transiently unreachable.
+        }
+      }
+
+      const nowIso = options?.nowIso ?? "";
+      const parsedNowMs = nowIso ? Date.parse(nowIso) : Number.NaN;
+      const dedupeFile = options?.dotmailDedupeFile;
+      const dedupeMap = readDingTalkDedupe(dedupeFile);
+      const check = shouldSkipDotmailEvent({
+        issue: effectiveIssue,
+        dedupeMap,
+        nowMs: Number.isFinite(parsedNowMs) ? parsedNowMs : Number.POSITIVE_INFINITY,
+      });
+      if (check.skip) {
+        return { ok: true, summary: check.reason ?? "skipped" };
+      }
+
+      const smtpHost = secrets.dotmail_smtp_host?.trim() || "smtp.gmail.com";
+      const smtpPort = secrets.dotmail_smtp_port ?? 465;
+      const smtpUser = secrets.dotmail_smtp_user?.trim() || "source2728@gmail.com";
+      const dotmailTo = secrets.dotmail_to?.trim() || "source2728@dotmail.com";
+      const smtpPass = resolveDotmailSmtpPassword(secrets, smtpUser);
+      if (!smtpPass) {
+        return {
+          ok: false,
+          summary: `missing_dotmail_smtp_pass (set Keychain service=t3code-dotmail-smtp account=${smtpUser} or DOTMAIL_SMTP_PASS)`,
+        };
+      }
+
+      const { subject, body } = buildDotmailMessage({ issue: effectiveIssue, comments });
+      const sent = sendDotmailSmtp({
+        host: smtpHost,
+        port: smtpPort,
+        user: smtpUser,
+        pass: smtpPass,
+        to: dotmailTo,
+        subject,
+        body,
+      });
+      if (sent.ok) {
+        recordDingTalkDedupe(dedupeFile, check.dedupeKey, nowIso);
+        return { ok: true, summary: `dotmail_sent:${check.dedupeKey}` };
+      }
+      return { ok: false, summary: `dotmail_smtp_error:${sent.error ?? "unknown"}` };
+    }
+
+    case "dot_dingtalk_bridge": {
+      const comment = event.comment;
+      if (!comment) return { ok: true, summary: "skipped:missing_comment" };
+      const summary = extractDotNotifyHumanMessage(comment.body);
+      if (!summary) {
+        return { ok: true, summary: "skipped:not_dot_notify" };
+      }
+
+      const webhookUrl = secrets.dingtalk_webhook_url;
+      if (!webhookUrl) {
+        return { ok: false, summary: "missing DINGTALK_WEBHOOK_URL" };
+      }
+
+      const dedupeKey = `dot-comment:${comment.id}`;
+      const seen = readDingTalkDedupe(options?.dedupeFile);
+      if (dedupeKey in seen) {
+        return { ok: true, summary: "deduped_persistent" };
+      }
+
+      let effectiveIssue: Pick<NormalizedIssue, "identifier" | "title" | "stateName" | "url"> =
+        event.issue ?? {
+          identifier: comment.issueId ?? "UNKNOWN",
+          title: "",
+          stateName: "",
+          url: comment.url ?? "",
+        };
+      const lookupRef = event.issue?.id ?? comment.issueId;
+      if (
+        linearAuth &&
+        lookupRef &&
+        (!effectiveIssue.title || effectiveIssue.identifier === lookupRef)
+      ) {
+        try {
+          const full = await fetchLinearIssue(linearAuth, lookupRef);
+          if (full && !full.archived) {
+            effectiveIssue = full.issue;
+          }
+        } catch {
+          // Best-effort enrichment; fall back to webhook payload.
+        }
+      }
+
+      const { title, text } = buildDotDingTalkBridgeMessage({
+        issue: effectiveIssue,
+        summary,
+        ...(comment.url !== undefined ? { commentUrl: comment.url } : {}),
+      });
+      const sent = await sendDingTalkMarkdown(webhookUrl, title, text);
+      if (sent) {
+        recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
+      }
+      return { ok: sent, summary: sent ? "dot_dingtalk_sent" : "dingtalk_http_error" };
     }
 
     case "custom": {

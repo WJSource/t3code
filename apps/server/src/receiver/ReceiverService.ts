@@ -448,6 +448,7 @@ const make = Effect.gen(function* () {
         try: () =>
           executeScriptAction(scriptAction, event, secrets, {
             dedupeFile: NodePath.join(storePaths.automationsDir, "dingtalk-dedupe.json"),
+            dotmailDedupeFile: NodePath.join(storePaths.automationsDir, "dotmail-dedupe.json"),
             nowIso: startedAt,
             reposConfig: loadReposConfigFromDisk(storePaths),
             threadUrl: resolveThreadUrlForEvent(event),

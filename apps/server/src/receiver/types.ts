@@ -34,6 +34,8 @@ export type ReceiverScriptName =
   | "linear_parent_enter_review"
   | "linear_milestone_advance"
   | "dingtalk_notify"
+  | "dotmail_forward"
+  | "dot_dingtalk_bridge"
   | "asset_guard"
   | "review_auto_merge"
   | "custom";
@@ -130,11 +132,20 @@ export interface NormalizedIssue {
   readonly projectName?: string;
 }
 
+export interface NormalizedComment {
+  readonly id: string;
+  readonly body: string;
+  readonly url?: string;
+  readonly userName?: string;
+  readonly issueId?: string;
+}
+
 export interface NormalizedEvent {
   readonly source: ReceiverTriggerSource;
   readonly eventType: string;
   readonly idempotencyKey: string;
   readonly issue?: NormalizedIssue;
+  readonly comment?: NormalizedComment;
   readonly legacyTaskKey?: string;
   readonly linearAuth?: string;
   readonly sourceThreadId?: string;

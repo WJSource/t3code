@@ -182,6 +182,64 @@ export const normalizeLinearWebhook = (
 ): ReadonlyArray<NormalizedEvent> => {
   const action = String(body.action ?? "").toLowerCase();
   const type = String(body.type ?? "");
+
+  if (type === "Comment") {
+    if (action !== "create") return [];
+    const data = (body.data ?? {}) as Record<string, unknown>;
+    const commentId = String(data.id ?? "");
+    const commentBody = String(data.body ?? "");
+    if (!commentBody.trim()) return [];
+    const issueObj = (data.issue ?? {}) as Record<string, unknown>;
+    const userObj = (data.user ?? {}) as Record<string, unknown>;
+    const issueId =
+      (typeof data.issueId === "string" && data.issueId) ||
+      (typeof issueObj.id === "string" && issueObj.id) ||
+      "";
+    const issueIdentifier = String(issueObj.identifier ?? issueId);
+    const issueState = (issueObj.state ?? {}) as Record<string, unknown>;
+    const issueTeam = (issueObj.team ?? {}) as Record<string, unknown>;
+    const commentUrl =
+      (typeof body.url === "string" && body.url) ||
+      (typeof data.url === "string" && data.url) ||
+      undefined;
+    const userName = typeof userObj.name === "string" ? userObj.name : undefined;
+    const issue: NormalizedIssue | undefined =
+      issueId || issueIdentifier
+        ? {
+            id: issueId || issueIdentifier,
+            identifier: issueIdentifier || issueId,
+            title: String(issueObj.title ?? ""),
+            description: String(issueObj.description ?? ""),
+            url: String(
+              issueObj.url ??
+                (issueIdentifier ? `https://linear.app/issue/${issueIdentifier}` : ""),
+            ),
+            teamKey: String(issueTeam.key ?? issueIdentifier.split("-")[0] ?? ""),
+            stateName: String(issueState.name ?? ""),
+            stateType: String(issueState.type ?? ""),
+            labels: extractLabels(issueObj.labels),
+          }
+        : undefined;
+    const baseKey =
+      deliveryId || commentId || `${issueIdentifier}:${String(body.webhookTimestamp ?? nowMs)}`;
+    return [
+      {
+        source: "linear",
+        eventType: "comment_created",
+        idempotencyKey: `linear:comment:${commentId || baseKey}`,
+        ...(issue !== undefined ? { issue } : {}),
+        comment: {
+          id: commentId || baseKey,
+          body: commentBody,
+          ...(commentUrl !== undefined ? { url: commentUrl } : {}),
+          ...(userName !== undefined ? { userName } : {}),
+          ...(issueId ? { issueId } : {}),
+        },
+        rawPayload: body,
+      },
+    ];
+  }
+
   if (type && type !== "Issue") return [];
 
   const data = (body.data ?? body.issue ?? {}) as Record<string, unknown>;

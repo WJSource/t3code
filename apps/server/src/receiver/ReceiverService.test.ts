@@ -26,11 +26,15 @@ import {
 } from "./ruleStore.ts";
 import {
   buildDingTalkNotifyMessage,
+  buildDotDingTalkBridgeMessage,
+  buildDotmailMessage,
   buildNextMilestoneIssueSpec,
   buildT3ThreadUrl,
   countRecentRuleTimeouts,
   detectMilestoneFromIssue,
+  executeScriptAction,
   extractCharterMilestoneSection,
+  extractDotNotifyHumanMessage,
   extractGitLabMrRefs,
   hasLatestReviewApproval,
   isMilestoneParentIssue,
@@ -39,6 +43,8 @@ import {
   parentIntegrationBranchName,
   requiresManualAcceptance,
   runMilestoneParentBuildAndSmoke,
+  sanitizeTextForDotmail,
+  shouldSkipDotmailEvent,
 } from "./scriptActions.ts";
 import { isDisallowedProvider, type ReceiverReposConfig, type ReceiverRule } from "./types.ts";
 
@@ -654,5 +660,123 @@ action:
       nowMs,
     );
     expect(count).toBe(2);
+  });
+
+  it("normalizes Linear Comment create webhooks and bridges [dot:notify-human] comments", async () => {
+    const events = normalizeLinearWebhook(
+      {
+        action: "create",
+        type: "Comment",
+        url: "https://linear.app/wenjingai/issue/LAB-501#comment-c1",
+        data: {
+          id: "c-100",
+          body: "[dot:notify-human] 需要拍板：是否把 M2 关卡拆成两张单？",
+          issueId: "iss-501",
+          issue: {
+            id: "iss-501",
+            identifier: "LAB-501",
+            title: "三波守线 M2 关卡配置",
+            url: "https://linear.app/wenjingai/issue/LAB-501",
+            team: { key: "LAB" },
+            state: { name: "Blocked", type: "unstarted" },
+          },
+        },
+      },
+      "deliv-c1",
+    );
+    expect(events).toHaveLength(1);
+    expect(events[0]?.eventType).toBe("comment_created");
+    expect(events[0]?.comment?.id).toBe("c-100");
+
+    const bridgeRule: ReceiverRule = {
+      id: "dot-dingtalk-bridge",
+      name: "Dot → 钉钉单聊桥接",
+      enabled: true,
+      trigger: { source: "linear", events: ["comment_created"] },
+      action: { type: "script", script: "dot_dingtalk_bridge" },
+    };
+    expect(matchRule(bridgeRule, events[0]!)).toBe(true);
+    expect(extractDotNotifyHumanMessage("普通评审评论")).toBeNull();
+    expect(extractDotNotifyHumanMessage("[DOT:NOTIFY-HUMAN] 请确认数值上限")).toBe(
+      "请确认数值上限",
+    );
+
+    const card = buildDotDingTalkBridgeMessage({
+      issue: events[0]!.issue!,
+      summary: extractDotNotifyHumanMessage(events[0]!.comment!.body)!,
+      commentUrl: events[0]!.comment!.url,
+    });
+    expect(card.title).toBe("Dot 提醒你处理：LAB-501");
+    expect(card.text).toContain("需要拍板");
+    expect(card.text).toContain("LAB-501#comment-c1");
+
+    const ignoredEvents = normalizeLinearWebhook({
+      action: "create",
+      type: "Comment",
+      data: { id: "c-101", body: "只是普通评论", issueId: "iss-501" },
+    });
+    const skippedRes = await executeScriptAction(
+      { type: "script", script: "dot_dingtalk_bridge" },
+      ignoredEvents[0]!,
+      {},
+    );
+    expect(skippedRes).toEqual({ ok: true, summary: "skipped:not_dot_notify" });
+  });
+
+  it("sanitizes secrets, enforces anti-loop + cooldown, and formats Dotmail messages", () => {
+    const clean = sanitizeTextForDotmail(
+      "Token Bearer abcdef1234567890 and lin_api_secretTokenValue12345 and https://x?access_token=tok123",
+    );
+    expect(clean).not.toContain("abcdef1234567890");
+    expect(clean).not.toContain("lin_api_secretTokenValue12345");
+    expect(clean).not.toContain("tok123");
+    expect(clean).toContain("[REDACTED]");
+
+    const nowMs = Date.parse("2026-12-18T12:00:00.000Z");
+    expect(
+      shouldSkipDotmailEvent({
+        issue: {
+          identifier: "LAB-502",
+          stateName: "Backlog",
+          description: "自动拆单\ncreated-by: dot",
+        },
+        dedupeMap: {},
+        nowMs,
+      }).skip,
+    ).toBe(true);
+
+    expect(
+      shouldSkipDotmailEvent({
+        issue: { identifier: "LAB-502", stateName: "Blocked", description: "普通阻塞" },
+        dedupeMap: { "LAB-502:Blocked": "2026-12-18T11:55:00.000Z" },
+        nowMs,
+      }),
+    ).toEqual({ skip: true, reason: "deduped_cooldown", dedupeKey: "LAB-502:Blocked" });
+
+    expect(
+      shouldSkipDotmailEvent({
+        issue: { identifier: "LAB-502", stateName: "Blocked", description: "普通阻塞" },
+        dedupeMap: { "LAB-502:Blocked": "2026-12-18T11:45:00.000Z" },
+        nowMs,
+      }).skip,
+    ).toBe(false);
+
+    const mail = buildDotmailMessage({
+      issue: {
+        identifier: "LAB-502",
+        title: "检查塔防波次配置",
+        description: "目标仓库：三波守线",
+        stateName: "Blocked",
+        teamKey: "LAB",
+        projectName: "三波守线",
+        labels: ["!game-config"],
+        url: "https://linear.app/wenjingai/issue/LAB-502",
+      },
+      comments: [{ body: "缺少 M2 数值上限", createdAt: "2026-12-18T11:58:00Z" }],
+    });
+    expect(mail.subject).toBe("[Linear-Event] LAB-502 -> Blocked | 检查塔防波次配置");
+    expect(mail.body).toContain("created-by: dot");
+    expect(mail.body).toContain("[dot:notify-human]");
+    expect(mail.body).toContain("缺少 M2 数值上限");
   });
 });
