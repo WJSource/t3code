@@ -1342,6 +1342,29 @@ action:
     expect(dirty.ok).toBe(false);
     expect(dirty.title).toContain("未提交改动");
 
+    let lockfileReset = false;
+    const lockfileOnly = await runSafeSelfUpdate({
+      runningCount: 0,
+      repoDir: "/tmp/fake",
+      execCmd: async (_cmd, args) => {
+        if (args[0] === "status") return { ok: true, stdout: " M pnpm-lock.yaml\n", stderr: "" };
+        if (args[0] === "checkout" && args[2] === "pnpm-lock.yaml") {
+          lockfileReset = true;
+          return { ok: true, stdout: "", stderr: "" };
+        }
+        if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") {
+          return { ok: true, stdout: "feat/local-receiver\n", stderr: "" };
+        }
+        if (args[0] === "rev-parse" && args[1] === "--short") {
+          return { ok: true, stdout: "aaa1111\n", stderr: "" };
+        }
+        return { ok: true, stdout: "Already up to date.\n", stderr: "" };
+      },
+    });
+    expect(lockfileReset).toBe(true);
+    expect(lockfileOnly.ok).toBe(true);
+    expect(lockfileOnly.updated).toBe(false);
+
     let headCalls = 0;
     const upToDate = await runSafeSelfUpdate({
       runningCount: 0,

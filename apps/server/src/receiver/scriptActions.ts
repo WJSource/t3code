@@ -2355,12 +2355,23 @@ export const runSafeSelfUpdate = async (params: {
       text: (statusRes.stderr || statusRes.stdout).trim().slice(-600) || "git status 失败",
     };
   }
-  if (statusRes.stdout.trim().length > 0 && !force) {
-    return {
-      ok: false,
-      title: "已中止自更新（仓库存在未提交改动）",
-      text: `\`${repoDir}\` 有未提交文件，已中止拉取以防冲突：\n\`\`\`\n${statusRes.stdout.trim().slice(0, 400)}\n\`\`\``,
-    };
+  if (statusRes.stdout.trim().length > 0) {
+    const dirtyLines = statusRes.stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const onlyLockfile =
+      dirtyLines.length > 0 &&
+      dirtyLines.every((line) => /^[A-Z?]{1,2}\s+pnpm-lock\.yaml$/u.test(line));
+    if (onlyLockfile) {
+      await execCmd("git", ["checkout", "--", "pnpm-lock.yaml"], repoDir, 15_000);
+    } else if (!force) {
+      return {
+        ok: false,
+        title: "已中止自更新（仓库存在未提交改动）",
+        text: `\`${repoDir}\` 有未提交文件，已中止拉取以防冲突：\n\`\`\`\n${statusRes.stdout.trim().slice(0, 400)}\n\`\`\``,
+      };
+    }
   }
 
   const branchRes = await execCmd("git", ["rev-parse", "--abbrev-ref", "HEAD"], repoDir, 10_000);
