@@ -64,6 +64,17 @@ export const isSlackWatchdogCommand = (prompt: string): boolean => {
   return /^(\/?watchdog|巡检|立即巡检|手动巡检|自检|立即自检)$/iu.test(normalized);
 };
 
+export const parseSlackSelfUpdateCommand = (prompt: string): { readonly force: boolean } | null => {
+  const normalized = prompt.trim().replace(/[。！!？?]+$/u, "");
+  if (/^(\/?self-update|更新服务|自更新|拉取重启|重启更新)$/iu.test(normalized)) {
+    return { force: false };
+  }
+  if (/^(\/?self-update\s+--force|强制更新服务|强制自更新|强制重启更新)$/iu.test(normalized)) {
+    return { force: true };
+  }
+  return null;
+};
+
 export const parseAllowedSlackUsers = (raw?: string): ReadonlySet<string> => {
   const source = raw?.trim() || DEFAULT_ALLOWED_SLACK_USERS;
   const ids = source
@@ -286,6 +297,15 @@ export interface SlackAgentBridgeDeps {
     { readonly ok: boolean; readonly title: string; readonly text: string },
     Error
   >;
+  readonly runSelfUpdate?: (options: { readonly force: boolean }) => Effect.Effect<
+    {
+      readonly ok: boolean;
+      readonly title: string;
+      readonly text: string;
+      readonly scheduleRestart?: () => void;
+    },
+    Error
+  >;
 }
 
 const trySlack = <A>(thunk: () => Promise<A>): Effect.Effect<A, SlackBridgeError> =>
@@ -360,6 +380,57 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
         if (dispatcher) {
           yield* trySlack(() => dispatcher.close()).pipe(Effect.ignore);
         }
+        return;
+      }
+
+      const selfUpdateCmd = parseSlackSelfUpdateCommand(prompt);
+      if (selfUpdateCmd && deps.runSelfUpdate) {
+        const res = yield* deps.runSelfUpdate(selfUpdateCmd).pipe(
+          Effect.catch((err) =>
+            Effect.succeed({
+              ok: false,
+              title: "自更新失败",
+              text: err instanceof Error ? err.message : String(err),
+              scheduleRestart: undefined,
+            }),
+          ),
+        );
+        yield* trySlack(() =>
+          slackApiPost(
+            "chat.postMessage",
+            config.botToken,
+            {
+              channel,
+              thread_ts: replyThreadTs,
+              text: `*${res.title}*\n${res.text}`,
+            },
+            dispatcher,
+          ),
+        ).pipe(Effect.ignore);
+        yield* trySlack(() =>
+          slackApiPost(
+            "reactions.remove",
+            config.botToken,
+            { channel, timestamp: event.ts!, name: "eyes" },
+            dispatcher,
+          ),
+        ).pipe(Effect.ignore);
+        yield* trySlack(() =>
+          slackApiPost(
+            "reactions.add",
+            config.botToken,
+            {
+              channel,
+              timestamp: event.ts!,
+              name: res.ok ? "white_check_mark" : "x",
+            },
+            dispatcher,
+          ),
+        ).pipe(Effect.ignore);
+        if (dispatcher) {
+          yield* trySlack(() => dispatcher.close()).pipe(Effect.ignore);
+        }
+        res.scheduleRestart?.();
         return;
       }
 

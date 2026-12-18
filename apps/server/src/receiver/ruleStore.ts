@@ -42,6 +42,30 @@ export interface ReceiverSecrets {
   readonly dotmail_smtp_pass?: string;
 }
 
+export interface WatchdogConfig {
+  readonly enabled: boolean;
+  readonly interval_minutes: number;
+  readonly heartbeat_hours: ReadonlyArray<number>;
+  readonly ghost_running_minutes: number;
+  readonly stale_todo_minutes: number;
+  readonly stalled_progress_minutes: number;
+  readonly blocked_waiting_minutes: number;
+  readonly auto_heal_cooldown_minutes: number;
+  readonly anomaly_cooldown_minutes: number;
+}
+
+export const DEFAULT_WATCHDOG_CONFIG: WatchdogConfig = {
+  enabled: true,
+  interval_minutes: 15,
+  heartbeat_hours: [9, 14, 19, 23],
+  ghost_running_minutes: 30,
+  stale_todo_minutes: 30,
+  stalled_progress_minutes: 120,
+  blocked_waiting_minutes: 30,
+  auto_heal_cooldown_minutes: 120,
+  anomaly_cooldown_minutes: 240,
+};
+
 export interface RuleStorePaths {
   readonly automationsDir: string;
   readonly rulesDir: string;
@@ -51,6 +75,7 @@ export interface RuleStorePaths {
   readonly runsFile: string;
   readonly leasesFile: string;
   readonly secretsFile: string;
+  readonly watchdogFile: string;
   readonly defaultWorkspaceDir: string;
 }
 
@@ -65,6 +90,7 @@ export const resolveRuleStorePaths = (baseDir: string): RuleStorePaths => {
     runsFile: NodePath.join(automationsDir, "runs.jsonl"),
     leasesFile: NodePath.join(automationsDir, "leases.json"),
     secretsFile: NodePath.join(automationsDir, "secrets.json"),
+    watchdogFile: NodePath.join(automationsDir, "watchdog.yaml"),
     defaultWorkspaceDir: NodePath.join(baseDir, "workspace"),
   };
 };
@@ -157,6 +183,65 @@ export const updateRuleOnDisk = (
     return updated;
   }
   return null;
+};
+
+const positiveMinutes = (value: unknown, fallback: number): number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 1 ? value : fallback;
+
+export const loadWatchdogConfigFromDisk = (paths: RuleStorePaths): WatchdogConfig => {
+  const candidates = [
+    paths.watchdogFile,
+    NodePath.join(paths.automationsDir, "watchdog.yml"),
+    NodePath.join(paths.automationsDir, "watchdog.json"),
+  ];
+  const filePath = candidates.find((p) => NodeFS.existsSync(p));
+  if (!filePath) return DEFAULT_WATCHDOG_CONFIG;
+  try {
+    const raw = NodeFS.readFileSync(filePath, "utf8");
+    const parsed = (
+      filePath.endsWith(".json") ? JSON.parse(raw) : YAML.parse(raw)
+    ) as Partial<WatchdogConfig> | null;
+    if (!parsed || typeof parsed !== "object") return DEFAULT_WATCHDOG_CONFIG;
+    const hours = Array.isArray(parsed.heartbeat_hours)
+      ? parsed.heartbeat_hours.filter(
+          (h): h is number => typeof h === "number" && Number.isInteger(h) && h >= 0 && h <= 23,
+        )
+      : [...DEFAULT_WATCHDOG_CONFIG.heartbeat_hours];
+    return {
+      enabled: parsed.enabled !== false,
+      interval_minutes: positiveMinutes(
+        parsed.interval_minutes,
+        DEFAULT_WATCHDOG_CONFIG.interval_minutes,
+      ),
+      heartbeat_hours: hours,
+      ghost_running_minutes: positiveMinutes(
+        parsed.ghost_running_minutes,
+        DEFAULT_WATCHDOG_CONFIG.ghost_running_minutes,
+      ),
+      stale_todo_minutes: positiveMinutes(
+        parsed.stale_todo_minutes,
+        DEFAULT_WATCHDOG_CONFIG.stale_todo_minutes,
+      ),
+      stalled_progress_minutes: positiveMinutes(
+        parsed.stalled_progress_minutes,
+        DEFAULT_WATCHDOG_CONFIG.stalled_progress_minutes,
+      ),
+      blocked_waiting_minutes: positiveMinutes(
+        parsed.blocked_waiting_minutes,
+        DEFAULT_WATCHDOG_CONFIG.blocked_waiting_minutes,
+      ),
+      auto_heal_cooldown_minutes: positiveMinutes(
+        parsed.auto_heal_cooldown_minutes,
+        DEFAULT_WATCHDOG_CONFIG.auto_heal_cooldown_minutes,
+      ),
+      anomaly_cooldown_minutes: positiveMinutes(
+        parsed.anomaly_cooldown_minutes,
+        DEFAULT_WATCHDOG_CONFIG.anomaly_cooldown_minutes,
+      ),
+    };
+  } catch {
+    return DEFAULT_WATCHDOG_CONFIG;
+  }
 };
 
 export const loadReposConfigFromDisk = (paths: RuleStorePaths): ReceiverReposConfig => {

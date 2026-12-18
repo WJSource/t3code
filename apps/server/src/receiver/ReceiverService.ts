@@ -61,6 +61,7 @@ import {
   loadReposConfigFromDisk,
   loadRulesFromDisk,
   loadSecretsFromDisk,
+  loadWatchdogConfigFromDisk,
   readActiveLeases,
   readPromptFile,
   readRecentRuns,
@@ -86,6 +87,7 @@ import {
   parentIntegrationBranchName,
   runAssetGuardSync,
   runLinearHealthWatchdog,
+  runSafeSelfUpdate,
   shouldRunWatchdogTick,
   T3_RUN_STATUS_MARKER,
 } from "./scriptActions.ts";
@@ -1409,11 +1411,13 @@ const make = Effect.gen(function* () {
 
   const runWatchdogTick = Effect.fn("ReceiverService.runWatchdogTick")(function* () {
     if (isWatchdogDisabled()) return;
+    const watchdogConfig = loadWatchdogConfigFromDisk(storePaths);
+    if (!watchdogConfig.enabled) return;
     const secrets = loadSecretsFromDisk(storePaths);
     if (!secrets.linear_api_key) return;
     const now = yield* Clock.currentTimeMillis;
     const stateFile = NodePath.join(storePaths.automationsDir, "watchdog-state.json");
-    const due = shouldRunWatchdogTick(now, stateFile);
+    const due = shouldRunWatchdogTick(now, stateFile, watchdogConfig);
     if (!due) return;
 
     const runningKeys = new Set<string>(inFlightIssues);
@@ -1430,6 +1434,7 @@ const make = Effect.gen(function* () {
           ...(due.mode === "heartbeat" ? { slotKey: due.slotKey, slotLabel: due.slotLabel } : {}),
           stateFile,
           slackThreadsFile: NodePath.join(storePaths.automationsDir, "slack-threads.json"),
+          config: watchdogConfig,
           nowMs: now,
         }),
       catch: (cause) => new ReceiverOperationError({ cause }),
@@ -1465,6 +1470,7 @@ const make = Effect.gen(function* () {
       if (lease.issueKey) runningKeys.add(lease.issueKey);
     }
 
+    const watchdogConfig = loadWatchdogConfigFromDisk(storePaths);
     const res = yield* Effect.tryPromise({
       try: () =>
         runLinearHealthWatchdog({
@@ -1474,6 +1480,7 @@ const make = Effect.gen(function* () {
           slotLabel: "手动触发",
           stateFile,
           skipSlackNotify: true,
+          config: watchdogConfig,
           nowMs: now,
         }),
       catch: (cause) => new ReceiverOperationError({ cause }),
@@ -1741,6 +1748,15 @@ const make = Effect.gen(function* () {
             threadId,
           ),
         runWatchdogNow: () => runWatchdogNow(),
+        runSelfUpdate: ({ force }) =>
+          Effect.tryPromise({
+            try: () =>
+              runSafeSelfUpdate({
+                runningCount,
+                force,
+              }),
+            catch: (cause) => new ReceiverOperationError({ cause }),
+          }),
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("SlackAgentBridge background loop stopped", { cause }),

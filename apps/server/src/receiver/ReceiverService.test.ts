@@ -11,6 +11,7 @@ import {
   isAllowedSlackAgentEvent,
   isSlackWatchdogCommand,
   parseAllowedSlackUsers,
+  parseSlackSelfUpdateCommand,
   resolveDefaultSlackChannelId,
   resolveSlackWorkspaceCwd,
   stripSlackBotMention,
@@ -29,6 +30,7 @@ import {
   ensureRuleStoreDirs,
   hasActiveLease,
   loadRulesFromDisk,
+  loadWatchdogConfigFromDisk,
   releaseLease,
   releaseLeasesForIssue,
   resolveActionSkills,
@@ -44,6 +46,8 @@ import {
   buildWatchdogSlackMessage,
   resolveDueHeartbeatSlot,
   runLinearHealthWatchdog,
+  runSafeSelfUpdate,
+  shouldRunWatchdogTick,
   T3_RUN_STATUS_MARKER,
   buildNextMilestoneIssueSpec,
   buildT3ThreadUrl,
@@ -1265,5 +1269,142 @@ action:
     });
     expect(failed).toContain("T3 Code 执行失败");
     expect(failed).toContain("原因：Timed out after 600s");
+  });
+
+  it("hot-reloads watchdog.yaml config and applies custom interval/enabled overrides", () => {
+    const dir = makeTempBase();
+    const paths = resolveRuleStorePaths(dir);
+    ensureRuleStoreDirs(paths);
+
+    expect(loadWatchdogConfigFromDisk(paths).interval_minutes).toBe(15);
+
+    NodeFS.writeFileSync(
+      paths.watchdogFile,
+      [
+        "enabled: true",
+        "interval_minutes: 5",
+        "heartbeat_hours: [10, 22]",
+        "stalled_progress_minutes: 60",
+      ].join("\n"),
+      "utf8",
+    );
+    const cfg = loadWatchdogConfigFromDisk(paths);
+    expect(cfg.enabled).toBe(true);
+    expect(cfg.interval_minutes).toBe(5);
+    expect(cfg.heartbeat_hours).toEqual([10, 22]);
+    expect(cfg.stalled_progress_minutes).toBe(60);
+
+    const stateFile = NodePath.join(paths.automationsDir, "watchdog-state.json");
+    const baseMs = Date.parse("2026-12-18T03:30:00.000Z");
+    NodeFS.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        lastWatchdogAtMs: baseMs,
+        heartbeatSlots: {},
+        anomalyNotifiedAt: {},
+        autoHealAt: {},
+      }),
+      "utf8",
+    );
+    expect(shouldRunWatchdogTick(baseMs + 4 * 60 * 1000, stateFile, cfg)).toBeNull();
+    expect(shouldRunWatchdogTick(baseMs + 5 * 60 * 1000, stateFile, cfg)?.mode).toBe("watchdog");
+    expect(
+      shouldRunWatchdogTick(baseMs + 10 * 60 * 1000, stateFile, { ...cfg, enabled: false }),
+    ).toBeNull();
+  });
+
+  it("handles Slack self-update command parsing and safe update guards", async () => {
+    expect(parseSlackSelfUpdateCommand("更新服务")).toEqual({ force: false });
+    expect(parseSlackSelfUpdateCommand("/self-update")).toEqual({ force: false });
+    expect(parseSlackSelfUpdateCommand("强制更新服务！")).toEqual({ force: true });
+    expect(parseSlackSelfUpdateCommand("帮我看看为什么更新服务失败")).toBeNull();
+
+    const busy = await runSafeSelfUpdate({ runningCount: 1, repoDir: "/tmp/fake" });
+    expect(busy.ok).toBe(false);
+    expect(busy.scheduleRestart).toBeUndefined();
+
+    const dirty = await runSafeSelfUpdate({
+      runningCount: 0,
+      repoDir: "/tmp/fake",
+      execCmd: async (_cmd, args) =>
+        args[0] === "status"
+          ? { ok: true, stdout: " M apps/server/src/index.ts\n", stderr: "" }
+          : { ok: true, stdout: "", stderr: "" },
+    });
+    expect(dirty.ok).toBe(false);
+    expect(dirty.title).toContain("未提交改动");
+
+    let headCalls = 0;
+    const upToDate = await runSafeSelfUpdate({
+      runningCount: 0,
+      repoDir: "/tmp/fake",
+      execCmd: async (_cmd, args) => {
+        if (args[0] === "status") return { ok: true, stdout: "", stderr: "" };
+        if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") {
+          return { ok: true, stdout: "feat/local-receiver\n", stderr: "" };
+        }
+        if (args[0] === "rev-parse" && args[1] === "--short") {
+          headCalls++;
+          return { ok: true, stdout: "aaa1111\n", stderr: "" };
+        }
+        return { ok: true, stdout: "Already up to date.\n", stderr: "" };
+      },
+    });
+    expect(upToDate.ok).toBe(true);
+    expect(upToDate.updated).toBe(false);
+    expect(upToDate.scheduleRestart).toBeUndefined();
+    expect(headCalls).toBe(2);
+
+    let buildFailRestarted = false;
+    let shaToggle = 0;
+    const buildFailed = await runSafeSelfUpdate({
+      runningCount: 0,
+      repoDir: "/tmp/fake",
+      execCmd: async (cmd, args) => {
+        if (cmd.endsWith("vp")) return { ok: false, stdout: "", stderr: "tsc error" };
+        if (args[0] === "status") return { ok: true, stdout: "", stderr: "" };
+        if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") {
+          return { ok: true, stdout: "feat/local-receiver\n", stderr: "" };
+        }
+        if (args[0] === "rev-parse" && args[1] === "--short") {
+          shaToggle++;
+          return { ok: true, stdout: shaToggle === 1 ? "aaa1111\n" : "bbb2222\n", stderr: "" };
+        }
+        return { ok: true, stdout: "Updating aaa1111..bbb2222\n", stderr: "" };
+      },
+      scheduleRestart: () => {
+        buildFailRestarted = true;
+      },
+    });
+    expect(buildFailed.ok).toBe(false);
+    expect(buildFailed.scheduleRestart).toBeUndefined();
+    expect(buildFailRestarted).toBe(false);
+
+    let restartedLabel = "";
+    let shaToggleOk = 0;
+    const updatedOk = await runSafeSelfUpdate({
+      runningCount: 0,
+      repoDir: "/tmp/fake",
+      launchdLabel: "com.wjsource.t3code-server",
+      execCmd: async (_cmd, args) => {
+        if (args[0] === "status") return { ok: true, stdout: "", stderr: "" };
+        if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") {
+          return { ok: true, stdout: "feat/local-receiver\n", stderr: "" };
+        }
+        if (args[0] === "rev-parse" && args[1] === "--short") {
+          shaToggleOk++;
+          return { ok: true, stdout: shaToggleOk === 1 ? "aaa1111\n" : "bbb2222\n", stderr: "" };
+        }
+        return { ok: true, stdout: "ok\n", stderr: "" };
+      },
+      scheduleRestart: (label) => {
+        restartedLabel = label;
+      },
+    });
+    expect(updatedOk.ok).toBe(true);
+    expect(updatedOk.updated).toBe(true);
+    expect(updatedOk.scheduleRestart).toBeDefined();
+    updatedOk.scheduleRestart?.();
+    expect(restartedLabel).toBe("com.wjsource.t3code-server");
   });
 });

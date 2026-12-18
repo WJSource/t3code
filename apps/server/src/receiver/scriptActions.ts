@@ -18,7 +18,7 @@ import {
   updateLinearIssueStateAndLabels,
 } from "./linearClient.ts";
 import { resolveRepoForText } from "./matcher.ts";
-import type { ReceiverSecrets } from "./ruleStore.ts";
+import type { ReceiverSecrets, WatchdogConfig } from "./ruleStore.ts";
 import { resolveDefaultSlackChannelId, writeSlackThreadBinding } from "./SlackAgentBridge.ts";
 import type {
   NormalizedEvent,
@@ -2049,6 +2049,7 @@ export const runLinearHealthWatchdog = async (params: {
   readonly slotLabel?: string;
   readonly stateFile?: string;
   readonly slackThreadsFile?: string;
+  readonly config?: Partial<WatchdogConfig>;
   readonly nowMs?: number;
   readonly issuesOverride?: ReadonlyArray<NormalizedIssue>;
   readonly removeRunningLabel?: (issueId: string) => Promise<void>;
@@ -2073,12 +2074,33 @@ export const runLinearHealthWatchdog = async (params: {
     };
   }
 
+  const autoHealCooldownMs =
+    params.config?.auto_heal_cooldown_minutes !== undefined
+      ? params.config.auto_heal_cooldown_minutes * 60 * 1000
+      : WATCHDOG_AUTO_HEAL_COOLDOWN_MS;
+  const anomalyCooldownMs =
+    params.config?.anomaly_cooldown_minutes !== undefined
+      ? params.config.anomaly_cooldown_minutes * 60 * 1000
+      : WATCHDOG_ANOMALY_COOLDOWN_MS;
+
   const state = readWatchdogState(params.stateFile);
   const issues = params.issuesOverride ?? (await listRecentActiveLinearIssues(linearAuth!));
   const report = analyzeLinearHealth({
     issues,
     runningIssueKeys: params.runningIssueKeys,
     nowMs,
+    ...(params.config?.ghost_running_minutes !== undefined
+      ? { ghostRunningThresholdMs: params.config.ghost_running_minutes * 60 * 1000 }
+      : {}),
+    ...(params.config?.stale_todo_minutes !== undefined
+      ? { staleTodoThresholdMs: params.config.stale_todo_minutes * 60 * 1000 }
+      : {}),
+    ...(params.config?.stalled_progress_minutes !== undefined
+      ? { stalledProgressThresholdMs: params.config.stalled_progress_minutes * 60 * 1000 }
+      : {}),
+    ...(params.config?.blocked_waiting_minutes !== undefined
+      ? { blockedThresholdMs: params.config.blocked_waiting_minutes * 60 * 1000 }
+      : {}),
   });
 
   const healed: string[] = [];
@@ -2087,7 +2109,7 @@ export const runLinearHealthWatchdog = async (params: {
 
   for (const issue of report.ghostRunning) {
     const lastHeal = state.autoHealAt[issue.identifier] ?? 0;
-    if (nowMs - lastHeal >= WATCHDOG_AUTO_HEAL_COOLDOWN_MS) {
+    if (nowMs - lastHeal >= autoHealCooldownMs) {
       try {
         if (params.removeRunningLabel) {
           await params.removeRunningLabel(issue.id);
@@ -2110,7 +2132,7 @@ export const runLinearHealthWatchdog = async (params: {
 
   for (const issue of report.staleTodo) {
     const lastHeal = state.autoHealAt[issue.identifier] ?? 0;
-    if (nowMs - lastHeal >= WATCHDOG_AUTO_HEAL_COOLDOWN_MS) {
+    if (nowMs - lastHeal >= autoHealCooldownMs) {
       state.autoHealAt[issue.identifier] = nowMs;
       healed.push(`补触发 Todo 滞留单 ${issue.identifier}`);
       reconcileIssueKeys.push(issue.identifier);
@@ -2140,8 +2162,7 @@ export const runLinearHealthWatchdog = async (params: {
     params.mode === "heartbeat"
       ? unhealedAnomalies
       : unhealedAnomalies.filter(
-          (item) =>
-            nowMs - (state.anomalyNotifiedAt[item.key] ?? 0) >= WATCHDOG_ANOMALY_COOLDOWN_MS,
+          (item) => nowMs - (state.anomalyNotifiedAt[item.key] ?? 0) >= anomalyCooldownMs,
         );
 
   const shouldNotify =
@@ -2198,20 +2219,193 @@ export const runLinearHealthWatchdog = async (params: {
 export const shouldRunWatchdogTick = (
   nowMs: number,
   stateFile: string | undefined,
+  config?: Partial<WatchdogConfig>,
 ):
   | { readonly mode: "heartbeat"; readonly slotKey: string; readonly slotLabel: string }
   | { readonly mode: "watchdog" }
   | null => {
+  if (config?.enabled === false) return null;
   const state = readWatchdogState(stateFile);
-  const dueSlot = resolveDueHeartbeatSlot(nowMs, state);
+  const dueSlot = resolveDueHeartbeatSlot(
+    nowMs,
+    state,
+    config?.heartbeat_hours ?? WATCHDOG_HEARTBEAT_HOURS,
+  );
   if (dueSlot) {
     return { mode: "heartbeat", slotKey: dueSlot.slotKey, slotLabel: dueSlot.label };
   }
+  const intervalMs =
+    config?.interval_minutes !== undefined
+      ? config.interval_minutes * 60 * 1000
+      : WATCHDOG_INTERVAL_MS;
   const lastAt = state.lastWatchdogAtMs ?? 0;
-  if (nowMs - lastAt >= WATCHDOG_INTERVAL_MS) {
+  if (nowMs - lastAt >= intervalMs) {
     return { mode: "watchdog" };
   }
   return null;
+};
+
+export interface SelfUpdateCommandResult {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+export interface SelfUpdateResult {
+  readonly ok: boolean;
+  readonly title: string;
+  readonly text: string;
+  readonly updated?: boolean;
+  readonly scheduleRestart?: () => void;
+}
+
+export const resolveT3CodeRepoDir = (startPath?: string): string | null => {
+  const explicit = (process.env.T3_RECEIVER_REPO_DIR ?? "").trim();
+  if (explicit && NodeFS.existsSync(NodePath.join(explicit, ".git"))) {
+    return explicit;
+  }
+  const seed = startPath ?? process.argv[1] ?? process.cwd();
+  let dir =
+    NodeFS.existsSync(seed) && NodeFS.statSync(seed).isDirectory() ? seed : NodePath.dirname(seed);
+  for (let i = 0; i < 8; i++) {
+    if (
+      NodeFS.existsSync(NodePath.join(dir, ".git")) &&
+      NodeFS.existsSync(NodePath.join(dir, "package.json")) &&
+      NodeFS.existsSync(NodePath.join(dir, "apps", "server"))
+    ) {
+      return dir;
+    }
+    const parent = NodePath.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+};
+
+const defaultExecAsync = (
+  cmd: string,
+  args: ReadonlyArray<string>,
+  cwd: string,
+  timeoutMs: number,
+): Promise<SelfUpdateCommandResult> =>
+  new Promise((resolve) => {
+    NodeChildProcess.execFile(
+      cmd,
+      [...args],
+      { cwd, timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          stdout: String(stdout ?? ""),
+          stderr: String(stderr ?? (err ? err.message : "")),
+        });
+      },
+    );
+  });
+
+const defaultScheduleLaunchdRestart = (label: string): void => {
+  const safeLabel = /^[A-Za-z0-9._-]+$/u.test(label) ? label : "com.wjsource.t3code-server";
+  const child = NodeChildProcess.spawn(
+    "/bin/sh",
+    ["-c", `sleep 2 && /bin/launchctl kickstart -k gui/$(id -u)/${safeLabel}`],
+    { detached: true, stdio: "ignore" },
+  );
+  child.unref();
+};
+
+export const runSafeSelfUpdate = async (params: {
+  readonly runningCount: number;
+  readonly force?: boolean;
+  readonly repoDir?: string | null;
+  readonly launchdLabel?: string;
+  readonly execCmd?: (
+    cmd: string,
+    args: ReadonlyArray<string>,
+    cwd: string,
+    timeoutMs: number,
+  ) => Promise<SelfUpdateCommandResult>;
+  readonly scheduleRestart?: (label: string) => void;
+}): Promise<SelfUpdateResult> => {
+  const force = params.force === true;
+  if (params.runningCount > 0 && !force) {
+    return {
+      ok: false,
+      title: "已跳过自更新（当前有任务运行中）",
+      text: `本机当前有 ${params.runningCount} 个任务正在执行，为避免中断工作已取消重启。等任务结束后再发「更新服务」，或发「强制更新服务」强行更新。`,
+    };
+  }
+  const repoDir = params.repoDir === undefined ? resolveT3CodeRepoDir() : params.repoDir;
+  if (!repoDir) {
+    return {
+      ok: false,
+      title: "自更新失败（未定位到仓库目录）",
+      text: "未能自动找到 t3code 仓库目录，请检查服务启动路径或配置 T3_RECEIVER_REPO_DIR。",
+    };
+  }
+  const execCmd = params.execCmd ?? defaultExecAsync;
+  const label =
+    params.launchdLabel ??
+    ((process.env.T3_RECEIVER_LAUNCHD_LABEL ?? "").trim() || "com.wjsource.t3code-server");
+
+  const statusRes = await execCmd("git", ["status", "--porcelain"], repoDir, 15_000);
+  if (!statusRes.ok) {
+    return {
+      ok: false,
+      title: "自更新失败（读取 git 状态异常）",
+      text: (statusRes.stderr || statusRes.stdout).trim().slice(-600) || "git status 失败",
+    };
+  }
+  if (statusRes.stdout.trim().length > 0 && !force) {
+    return {
+      ok: false,
+      title: "已中止自更新（仓库存在未提交改动）",
+      text: `\`${repoDir}\` 有未提交文件，已中止拉取以防冲突：\n\`\`\`\n${statusRes.stdout.trim().slice(0, 400)}\n\`\`\``,
+    };
+  }
+
+  const branchRes = await execCmd("git", ["rev-parse", "--abbrev-ref", "HEAD"], repoDir, 10_000);
+  const branch = (branchRes.ok && branchRes.stdout.trim()) || "feat/local-receiver";
+  const beforeRes = await execCmd("git", ["rev-parse", "--short", "HEAD"], repoDir, 10_000);
+  const beforeSha = beforeRes.ok ? beforeRes.stdout.trim() : "unknown";
+
+  const pullRes = await execCmd("git", ["pull", "--ff-only", "origin", branch], repoDir, 60_000);
+  if (!pullRes.ok) {
+    return {
+      ok: false,
+      title: "自更新失败（git pull 失败，服务未重启）",
+      text: (pullRes.stderr || pullRes.stdout).trim().slice(-800) || "git pull --ff-only 失败",
+    };
+  }
+
+  const afterRes = await execCmd("git", ["rev-parse", "--short", "HEAD"], repoDir, 10_000);
+  const afterSha = afterRes.ok ? afterRes.stdout.trim() : beforeSha;
+  if (afterSha === beforeSha && !force) {
+    return {
+      ok: true,
+      updated: false,
+      title: "已是最新版本，无需重启",
+      text: `分支：\`${branch}\` | 当前提交：\`${afterSha}\``,
+    };
+  }
+
+  const vpBin = NodePath.join(repoDir, "node_modules", ".bin", "vp");
+  const buildRes = await execCmd(vpBin, ["run", "--filter", "t3", "build"], repoDir, 180_000);
+  if (!buildRes.ok) {
+    return {
+      ok: false,
+      title: "编译失败，已取消重启（旧服务继续运行）",
+      text: (buildRes.stderr || buildRes.stdout).trim().slice(-900) || "vp build 失败",
+    };
+  }
+
+  const restartFn = params.scheduleRestart ?? defaultScheduleLaunchdRestart;
+  return {
+    ok: true,
+    updated: true,
+    title: "代码已更新并编译通过，2 秒后自动重启",
+    text: `分支：\`${branch}\` | 提交：\`${beforeSha}\` -> \`${afterSha}\`\n服务：\`${label}\``,
+    scheduleRestart: () => restartFn(label),
+  };
 };
 
 export const executeScriptAction = async (
