@@ -161,6 +161,40 @@ export const saveHandoffLedger = (filePath: string, data: HandoffLedgerData): vo
   NodeFS.renameSync(tmpPath, filePath);
 };
 
+export const DEFAULT_DELEGATE_ROUTING_CONFIG: DelegateRoutingConfig = {
+  agents: {
+    "codex-local": "1acae9ea-1117-4931-ab73-3bba158491ac",
+    "codex-art": "8fd4f815-f5a8-4e4e-94eb-f9cc680e2567",
+    "codex-unity": "68bc1f4c-0470-4df1-bc32-2d99fc9844fd",
+    codex: "dfccfed3-474b-44aa-a22f-5c1e350421d8",
+    build: "c70ea53e-a141-454d-929b-16d211c4b207",
+    "github-copilot": "68439e1f-3719-4a68-98ba-1536489b439a",
+  },
+  default_agent: "codex-local",
+  routes: [
+    { deliver_type: "!game-asset", stage: "!implement", agent: "codex-art" },
+    { deliver_type: "!game-feature", stage: "!implement", agent: "codex-unity" },
+    { deliver_type: "!bug-fix", stage: "!implement", agent: "codex-local" },
+    { stage: "!plan", agent: "codex-local" },
+    { stage: "!implement", agent: "codex-local" },
+    { stage: "!review", agent: "codex-local" },
+    { stage: "!triage", agent: "codex-local" },
+    { stage: "!accept", agent: "codex-local" },
+  ],
+};
+
+export const saveDelegateRoutingConfig = (
+  automationsDir: string,
+  config: DelegateRoutingConfig,
+): string => {
+  const filePath = NodePath.join(automationsDir, "delegates.yaml");
+  NodeFS.mkdirSync(automationsDir, { recursive: true });
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  NodeFS.writeFileSync(tmpPath, YAML.stringify(config), "utf8");
+  NodeFS.renameSync(tmpPath, filePath);
+  return filePath;
+};
+
 export const loadDelegateRoutingConfig = (automationsDir: string): DelegateRoutingConfig => {
   const candidates = [
     NodePath.join(automationsDir, "delegates.yaml"),
@@ -168,19 +202,32 @@ export const loadDelegateRoutingConfig = (automationsDir: string): DelegateRouti
     NodePath.join(automationsDir, "delegates.json"),
   ];
   const filePath = candidates.find((p) => NodeFS.existsSync(p));
-  if (!filePath) return { agents: {}, routes: [] };
+  if (!filePath) {
+    try {
+      saveDelegateRoutingConfig(automationsDir, DEFAULT_DELEGATE_ROUTING_CONFIG);
+    } catch {
+      // Fall back to in-memory defaults if automationsDir is read-only.
+    }
+    return DEFAULT_DELEGATE_ROUTING_CONFIG;
+  }
   try {
     const raw = NodeFS.readFileSync(filePath, "utf8");
     const parsed = (
       filePath.endsWith(".json") ? JSON.parse(raw) : YAML.parse(raw)
     ) as Partial<DelegateRoutingConfig> | null;
     return {
-      agents: parsed?.agents ?? {},
-      ...(parsed?.default_agent ? { default_agent: parsed.default_agent } : {}),
-      routes: Array.isArray(parsed?.routes) ? parsed.routes : [],
+      agents: parsed?.agents ?? DEFAULT_DELEGATE_ROUTING_CONFIG.agents,
+      ...(parsed?.default_agent
+        ? { default_agent: parsed.default_agent }
+        : DEFAULT_DELEGATE_ROUTING_CONFIG.default_agent
+          ? { default_agent: DEFAULT_DELEGATE_ROUTING_CONFIG.default_agent }
+          : {}),
+      routes: Array.isArray(parsed?.routes)
+        ? parsed.routes
+        : DEFAULT_DELEGATE_ROUTING_CONFIG.routes,
     };
   } catch {
-    return { agents: {}, routes: [] };
+    return DEFAULT_DELEGATE_ROUTING_CONFIG;
   }
 };
 

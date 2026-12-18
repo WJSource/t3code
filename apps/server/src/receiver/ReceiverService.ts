@@ -49,7 +49,12 @@ import {
   upsertLinearStatusComment,
 } from "./linearClient.ts";
 import type { HandoffStage } from "./handoffContract.ts";
-import { HandoffStateMachineEngine } from "./handoffEngine.ts";
+import {
+  HandoffStateMachineEngine,
+  loadDelegateRoutingConfig,
+  saveDelegateRoutingConfig,
+  type DelegateRoutingConfig,
+} from "./handoffEngine.ts";
 import {
   matchRule,
   normalizeGitLabWebhook,
@@ -247,6 +252,12 @@ export class ReceiverService extends Context.Service<
       headers: Readonly<Record<string, string | undefined>>,
       isLoopback: boolean,
     ) => Effect.Effect<ReceiverDispatchResponse>;
+    readonly getDelegatesConfig: () => Effect.Effect<DelegateRoutingConfig>;
+    readonly updateDelegatesConfig: (
+      rawBody: string,
+      headers: Readonly<Record<string, string | undefined>>,
+      isLoopback: boolean,
+    ) => Effect.Effect<ReceiverDispatchResponse>;
     readonly reconcileLinearOnce: () => Effect.Effect<{
       readonly scanned: number;
       readonly dispatched: number;
@@ -321,6 +332,7 @@ const make = Effect.gen(function* () {
 
   const storePaths = resolveRuleStorePaths(config.baseDir);
   ensureRuleStoreDirs(storePaths);
+  loadDelegateRoutingConfig(storePaths.automationsDir);
   const handoffEngine = new HandoffStateMachineEngine({
     automationsDir: storePaths.automationsDir,
   });
@@ -1940,6 +1952,42 @@ const make = Effect.gen(function* () {
           ),
         );
         return { status: result.status, body: result as unknown as Record<string, unknown> };
+      },
+    ),
+
+    getDelegatesConfig: Effect.fn("ReceiverService.getDelegatesConfig")(() =>
+      Effect.sync(() => loadDelegateRoutingConfig(storePaths.automationsDir)),
+    ),
+
+    updateDelegatesConfig: Effect.fn("ReceiverService.updateDelegatesConfig")(
+      function* (rawBody, headers, isLoopback) {
+        const secrets = loadSecretsFromDisk(storePaths);
+        const auth = headers.authorization ?? "";
+        if (!isLoopback && secrets.receiver_token && auth !== `Bearer ${secrets.receiver_token}`) {
+          return { status: 401, body: { error: "unauthorized" } };
+        }
+        const bodyOpt = yield* decodeJsonRecord(rawBody);
+        if (Option.isNone(bodyOpt)) {
+          return { status: 400, body: { error: "invalid_json" } };
+        }
+        const current = loadDelegateRoutingConfig(storePaths.automationsDir);
+        const raw = bodyOpt.value;
+        const next: DelegateRoutingConfig = {
+          agents:
+            raw.agents && typeof raw.agents === "object" && !Array.isArray(raw.agents)
+              ? (raw.agents as Readonly<Record<string, string>>)
+              : current.agents,
+          ...(typeof raw.default_agent === "string"
+            ? { default_agent: raw.default_agent }
+            : current.default_agent
+              ? { default_agent: current.default_agent }
+              : {}),
+          routes: Array.isArray(raw.routes)
+            ? (raw.routes as DelegateRoutingConfig["routes"])
+            : current.routes,
+        };
+        const filePath = saveDelegateRoutingConfig(storePaths.automationsDir, next);
+        return { status: 200, body: { ok: true, filePath, config: next } };
       },
     ),
 
