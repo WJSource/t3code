@@ -1033,6 +1033,22 @@ export const countRecentRuleTimeouts = (
   return count;
 };
 
+export const hasPersistentHumanDecisionAssist = (
+  dedupeFile: string | undefined,
+  issueKey: string,
+): boolean => {
+  const seen = readDingTalkDedupe(dedupeFile);
+  return `${issueKey}:Blocked:blocked` in seen || `${issueKey}:Blocked:assist` in seen;
+};
+
+export const markPersistentHumanDecisionAssist = (
+  dedupeFile: string | undefined,
+  issueKey: string,
+  timestampIso: string,
+): void => {
+  recordDingTalkDedupe(dedupeFile, `${issueKey}:Blocked:assist`, timestampIso);
+};
+
 export const isTimedOutDeliveryAlreadyCompleted = (
   ruleId: string,
   startedAtIso: string,
@@ -1043,6 +1059,9 @@ export const isTimedOutDeliveryAlreadyCompleted = (
     readonly comments: ReadonlyArray<{ readonly body: string; readonly createdAt: string }>;
   },
 ): boolean => {
+  if (ruleId === "human-decision-assist") {
+    return latest.stateName !== "Blocked";
+  }
   if (latest.stateType === "completed" || latest.stateType === "canceled") {
     return true;
   }

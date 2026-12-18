@@ -76,7 +76,9 @@ import {
   executeScriptAction,
   forwardToRemoteTarget,
   hasLatestReviewApproval,
+  hasPersistentHumanDecisionAssist,
   isTimedOutDeliveryAlreadyCompleted,
+  markPersistentHumanDecisionAssist,
   parentIntegrationBranchName,
   runAssetGuardSync,
 } from "./scriptActions.ts";
@@ -838,6 +840,22 @@ const make = Effect.gen(function* () {
     appendRunRecord(storePaths, queuedRecord);
 
     const inFlightKey = issueKey ? `${rule.id}:${issueKey}` : null;
+    const dingtalkDedupeFile = NodePath.join(storePaths.automationsDir, "dingtalk-dedupe.json");
+    if (
+      rule.id === "human-decision-assist" &&
+      issueKey &&
+      hasPersistentHumanDecisionAssist(dingtalkDedupeFile, issueKey)
+    ) {
+      return {
+        ...queuedRecord,
+        status: "skipped",
+        summary: "deduped_persistent_blocked_assist",
+        finishedAt: startedAt,
+      };
+    }
+    if (rule.id === "human-decision-assist" && issueKey) {
+      markPersistentHumanDecisionAssist(dingtalkDedupeFile, issueKey, startedAt);
+    }
     if (inFlightKey && issueKey) {
       inFlightIssueRules.add(inFlightKey);
       inFlightIssues.add(issueKey);
@@ -937,7 +955,8 @@ const make = Effect.gen(function* () {
           rule.id === "delegate-implement" ||
           rule.id === "delegate-implement-art" ||
           rule.id === "delegate-triage" ||
-          rule.id === "local-review");
+          rule.id === "local-review" ||
+          rule.id === "human-decision-assist");
       const handoffWatcher = shouldWatchHandoff
         ? yield* Effect.gen(function* () {
             const secrets = loadSecretsFromDisk(storePaths);
