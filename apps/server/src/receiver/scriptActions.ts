@@ -318,7 +318,7 @@ export const buildDotmailMessage = (params: {
     "1. Pure Linear coordination (labels/comments/cross-issue summary): handle directly via Linear plugin.",
     "2. Bug-fix within frozen design/contract (no scope/design change): DO NOT wait for human approval or post `[dot:notify-human]`. Check duplicates first, then create the `!bug-fix` issue directly in `Todo` under the parent issue (`parentId`, inheriting `projectId`, `projectMilestoneId`, `!milestone-auto`) with labels `!bug-fix`, `!implement`, `!devin`, `!local-swe21` and `created-by: dot` in description; move the blocked parent back to `In Progress` without `!review` so it auto-re-enters `!review` when fixed.",
     "3. New scope, design change, or non-bug-fix work: check duplicates first, then create a linked issue in Backlog (never Todo) with repo alias, delivery label, acceptance criteria, source issue key, and `created-by: dot` in description.",
-    "4. Needs human decision, acceptance, or Backlog approval (for item 3 only): reply to me AND post a short Linear comment on this issue starting with `[dot:notify-human]` (triggers DingTalk DM).",
+    "4. Needs human decision, acceptance, or Backlog approval (for item 3 only): reply to me AND post a short Linear comment on this issue starting with `[dot:notify-human]` (triggers Slack #研发总控台 alert).",
   );
   return { subject, body: lines.join("\n") };
 };
@@ -486,6 +486,61 @@ const resolveKeychainGeneric = (service: string, account: string): string | null
     { encoding: "utf8", timeout: 2000 },
   );
   return proc.status === 0 && proc.stdout.trim() ? proc.stdout.trim() : null;
+};
+
+const SLACK_WEBHOOK_PYTHON = `
+import json, sys, urllib.request
+
+payload = json.load(sys.stdin)
+body = json.dumps({"text": payload["text"]}).encode("utf-8")
+
+proxy = payload.get("proxy") or ""
+handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
+opener = urllib.request.build_opener(*handlers)
+req = urllib.request.Request(
+    payload["url"],
+    data=body,
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with opener.open(req, timeout=15) as resp:
+    text = resp.read().decode("utf-8", "replace").strip()
+    if resp.status >= 400:
+        sys.stderr.write(f"http={resp.status} body={text[:120]}\\n")
+        sys.exit(1)
+`;
+
+export const markdownToSlackMrkdwn = (title: string, markdown: string): string => {
+  const converted = markdown
+    .replace(/\*\*([^*\n]+)\*\*/gu, "*$1*")
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/gu, "<$2|$1>")
+    .replace(/\n{3,}/gu, "\n\n")
+    .trim();
+  return `*${title.trim()}*\n${converted}`;
+};
+
+const resolveSlackWebhookUrl = (secrets: ReceiverSecrets): string | null =>
+  secrets.slack_webhook_url?.trim() ||
+  resolveKeychainGeneric("t3code-slack-webhook-url", "default") ||
+  null;
+
+const sendSlackWebhook = async (params: {
+  readonly url: string;
+  readonly proxy?: string;
+  readonly title: string;
+  readonly text: string;
+}): Promise<boolean> => {
+  const res = await execPythonAsync(
+    SLACK_WEBHOOK_PYTHON,
+    JSON.stringify({
+      url: params.url,
+      proxy: params.proxy ?? "",
+      text: markdownToSlackMrkdwn(params.title, params.text),
+    }),
+    {},
+    18_000,
+  );
+  return res.ok;
 };
 
 const sendDotmailWebhook = (params: {
@@ -1656,9 +1711,10 @@ export const executeScriptAction = async (
       );
 
     case "dingtalk_notify": {
-      const webhookUrl = secrets.dingtalk_webhook_url;
-      if (!webhookUrl) {
-        return { ok: false, summary: "missing DINGTALK_WEBHOOK_URL" };
+      const slackWebhookUrl = resolveSlackWebhookUrl(secrets);
+      const dingtalkWebhookUrl = secrets.dingtalk_webhook_url?.trim();
+      if (!slackWebhookUrl && !dingtalkWebhookUrl) {
+        return { ok: false, summary: "missing SLACK_WEBHOOK_URL or DINGTALK_WEBHOOK_URL" };
       }
       const issue = event.issue;
       if (!issue) return { ok: false, summary: "missing issue payload" };
@@ -1691,7 +1747,9 @@ export const executeScriptAction = async (
         if (isManualAcceptance && !hasLatestReviewApproval(full.comments)) {
           return { ok: true, summary: "skipped:review_not_approved_yet" };
         }
-        const alreadyNotified = full.comments.some((c) => c.body.includes("已发过钉钉提醒"));
+        const alreadyNotified = full.comments.some(
+          (c) => c.body.includes("已发过钉钉提醒") || c.body.includes("已发过 Slack 提醒"),
+        );
         if (alreadyNotified) {
           recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
           return { ok: true, summary: "deduped_already_notified" };
@@ -1704,7 +1762,20 @@ export const executeScriptAction = async (
         threadUrl: options?.threadUrl ?? null,
         assistantReady: event.eventType === "chained_from:human-decision-assist",
       });
-      const sent = await sendDingTalkMarkdown(webhookUrl, title, text);
+      if (slackWebhookUrl) {
+        const proxyUrl = secrets.dotmail_proxy_url?.trim() || "http://127.0.0.1:7890";
+        const sent = await sendSlackWebhook({
+          url: slackWebhookUrl,
+          proxy: proxyUrl,
+          title,
+          text,
+        });
+        if (sent) {
+          recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
+        }
+        return { ok: sent, summary: sent ? "slack_sent" : "slack_http_error" };
+      }
+      const sent = await sendDingTalkMarkdown(dingtalkWebhookUrl!, title, text);
       if (sent) {
         recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
       }
@@ -1804,9 +1875,10 @@ export const executeScriptAction = async (
         return { ok: true, summary: "skipped:not_dot_notify" };
       }
 
-      const webhookUrl = secrets.dingtalk_webhook_url;
-      if (!webhookUrl) {
-        return { ok: false, summary: "missing DINGTALK_WEBHOOK_URL" };
+      const slackWebhookUrl = resolveSlackWebhookUrl(secrets);
+      const dingtalkWebhookUrl = secrets.dingtalk_webhook_url?.trim();
+      if (!slackWebhookUrl && !dingtalkWebhookUrl) {
+        return { ok: false, summary: "missing SLACK_WEBHOOK_URL or DINGTALK_WEBHOOK_URL" };
       }
 
       const dedupeKey = `dot-comment:${comment.id}`;
@@ -1843,7 +1915,20 @@ export const executeScriptAction = async (
         summary,
         ...(comment.url !== undefined ? { commentUrl: comment.url } : {}),
       });
-      const sent = await sendDingTalkMarkdown(webhookUrl, title, text);
+      if (slackWebhookUrl) {
+        const proxyUrl = secrets.dotmail_proxy_url?.trim() || "http://127.0.0.1:7890";
+        const sent = await sendSlackWebhook({
+          url: slackWebhookUrl,
+          proxy: proxyUrl,
+          title,
+          text,
+        });
+        if (sent) {
+          recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
+        }
+        return { ok: sent, summary: sent ? "dot_slack_sent" : "slack_http_error" };
+      }
+      const sent = await sendDingTalkMarkdown(dingtalkWebhookUrl!, title, text);
       if (sent) {
         recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
       }

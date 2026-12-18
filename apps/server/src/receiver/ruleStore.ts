@@ -24,6 +24,7 @@ export interface ReceiverSecrets {
   readonly gitlab_webhook_token?: string;
   readonly receiver_token?: string;
   readonly dingtalk_webhook_url?: string;
+  readonly slack_webhook_url?: string;
   readonly gitlab_token?: string;
   readonly dotmail_to?: string;
   readonly dotmail_webhook_url?: string;
@@ -200,6 +201,7 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
   const gitlabWebhookToken = process.env.GITLAB_WEBHOOK_TOKEN ?? fromFile.gitlab_webhook_token;
   const receiverToken = process.env.DEVIN_RECEIVER_TOKEN ?? fromFile.receiver_token ?? legacyToken;
   const dingtalkWebhookUrl = process.env.DINGTALK_WEBHOOK_URL ?? fromFile.dingtalk_webhook_url;
+  const slackWebhookUrl = process.env.SLACK_WEBHOOK_URL ?? fromFile.slack_webhook_url;
   const gitlabToken = process.env.GITLAB_TOKEN ?? fromFile.gitlab_token ?? legacyGitlabToken;
   const dotmailTo = process.env.DOTMAIL_TO ?? fromFile.dotmail_to;
   const dotmailWebhookUrl = process.env.DOTMAIL_WEBHOOK_URL ?? fromFile.dotmail_webhook_url;
@@ -226,6 +228,7 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
     ...(gitlabWebhookToken !== undefined ? { gitlab_webhook_token: gitlabWebhookToken } : {}),
     ...(receiverToken !== undefined ? { receiver_token: receiverToken } : {}),
     ...(dingtalkWebhookUrl !== undefined ? { dingtalk_webhook_url: dingtalkWebhookUrl } : {}),
+    ...(slackWebhookUrl !== undefined ? { slack_webhook_url: slackWebhookUrl } : {}),
     ...(gitlabToken !== undefined ? { gitlab_token: gitlabToken } : {}),
     ...(dotmailTo !== undefined ? { dotmail_to: dotmailTo } : {}),
     ...(dotmailWebhookUrl !== undefined ? { dotmail_webhook_url: dotmailWebhookUrl } : {}),
