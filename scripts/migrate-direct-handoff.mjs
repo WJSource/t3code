@@ -182,8 +182,8 @@ for (const fileName of ruleFiles) {
       if ((rule.action?.timeout_s ?? 0) < 3600) {
         rule.action.timeout_s = 3600;
       }
-      if (rule.action?.provider === "devin-acp" && rule.action?.model === "swe-2-1-medium") {
-        rule.action.model = "swe-2-1-low";
+      if (rule.action?.provider === "devin-acp" && rule.action?.model === "swe-2-1-low") {
+        rule.action.model = "swe-2-1-medium";
       }
     }
     if (rule.action?.on_failure?.remove_label === "!running") {
@@ -308,7 +308,7 @@ const humanDecisionRule = {
   action: {
     type: "thread",
     provider: "devin-acp",
-    model: "swe-2-1-low",
+    model: "swe-2-1-medium",
     runtime_mode: "full-access",
     workspace: "readonly_repo",
     prompt_file: humanDecisionPromptRel,
