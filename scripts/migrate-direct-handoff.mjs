@@ -328,6 +328,7 @@ const HANDOFF_SNIPPETS_BY_RULE = {
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态并将工单置为 \`In Progress\`。
 - **单单颗粒度约束（防超时）**：拆分 \`!game-asset\` 美术子单时，每张子单严格控制在 **3–5 组核心资产以内**（如战场底图/路径、塔与敌人精灵、基础 UI 与音效分单），严禁把整阶段全量美术塞进一张单。
 - **新建子单必填字段（防孤儿单卡死）**：建子单时**必须**继承父单的 \`projectId\`、\`projectMilestoneId\` 与 \`!milestone-auto\`（若父单有），且**必须带阶段标签**：直接实施子单（如 \`!document\` / \`!game-feature\` / \`!game-config\` / \`!game-asset\`）必带 \`!implement\`，仍需规划的父单型子单（\`!gameplay\` / \`!game-system\`）必带 \`!plan\`，严禁建出无阶段标签的子单。
+- **技术契约收口归属（防系统父单验收卡 Blocked）**：凡本轮规划在 \`spec/systems/*.md\` 冻结或新增了状态为 \`待实现\` 的技术契约（如 \`CT-xx\`），**必须**把「在实现完成后将该契约状态由 \`待实现\` 改为 \`生效\` 并通过 \`ops/design/tech-contract-check.py\`」明确写入对应落地实现子单（最后一张实现该契约的 \`!game-feature\` / \`!game-config\` 子单）的验收条件中，禁止留给只读整体验收的父单。
 - 规划完成并写回原单评论后，使用**单次** Linear API 更新直接完成阶段交接，然后立即结束 Turn：
   - **直接实施**：一次性移除 \`!plan\` 并添加 \`!implement\`（保留其他标签）。
   - **拆分子单**：若工单带 \`!milestone-auto\` 或方案已确认，直接按 \`work-breakdown\` 建好子单后移除 \`!plan\`；需人工拍板时保留 \`!plan\` 并将状态设为 \`Blocked\`。
@@ -362,6 +363,7 @@ const HANDOFF_SNIPPETS_BY_RULE = {
 ## 阶段交接（直连无分流，已移除 !running / !finished，覆盖旧 linear-session-labels 规则）
 - **严禁**添加、修改或依赖 \`!running\` / \`!finished\` 标签（本指令优先级高于旧 \`linear-session-labels\` 插件规则）；T3 Code 已自动管理运行态。
 - **高效评审原则（防超时）**：本 Prompt 已直接注入所需 Skill 正文及 MR 完整 Diff / CI 实况，**严禁重复调用 \`skill\` 工具**，也无需重复探索无关目录；请直接对照验收条件核验 diff 与 CI，在 2–4 步内给出明确结论并结束 Turn。
+- **契约生效兜底核验**：评审实现子单（尤其是负责落地某 \`待实现\` 技术契约的最后一张子单）时，顺手核对其负责的 \`spec/systems/*.md\` 契约条目是否已改为 \`生效\`；若漏改，直接在子单阶段给出 \`Request Changes\` 退回 \`!implement\` 补齐，避免拖到父单整体验收才卡成 \`Blocked\`。
 - **严禁**在本评审会话内自行调用 GitLab API 去 WIP、合并 MR、贴 \`!git-permission-denied\` 或把工单设为 \`Done\`（覆盖上文任何要求评审会话自行合单的旧指引）；合并与关单统一由 T3 Code 的 0 模型 \`route-review\` 使用本机 Maintainer Token 执行。
 - 若本单是父单（\`!game-system\` / \`!gameplay\`）：按对应父单 Skill 做整体验收核对，优先核验父单集成分支总 MR（\`integration/<parent-id> → master\`）、全部子单终态及验收场景/技术契约齐备。
 - 完成评审/验收后在 Linear 写明清晰结论（含 \`评审结论：Approve\` 或 \`评审结论：Request Changes\`），并立即结束 Turn：
