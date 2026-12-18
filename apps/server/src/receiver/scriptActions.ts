@@ -1837,6 +1837,7 @@ export interface WatchdogRunResult extends ScriptActionResult {
   readonly sentSlack: boolean;
   readonly healed: ReadonlyArray<string>;
   readonly reconcileIssueKeys: ReadonlyArray<string>;
+  readonly message?: { readonly title: string; readonly text: string };
 }
 
 const readWatchdogState = (stateFile: string | undefined): WatchdogState => {
@@ -2051,6 +2052,7 @@ export const runLinearHealthWatchdog = async (params: {
   readonly nowMs?: number;
   readonly issuesOverride?: ReadonlyArray<NormalizedIssue>;
   readonly removeRunningLabel?: (issueId: string) => Promise<void>;
+  readonly skipSlackNotify?: boolean;
   readonly sendSlackOverride?: (msg: {
     readonly title: string;
     readonly text: string;
@@ -2146,32 +2148,36 @@ export const runLinearHealthWatchdog = async (params: {
     params.mode === "heartbeat" || healed.length > 0 || freshAnomalies.length > 0;
 
   let sentSlack = false;
-  if (shouldNotify) {
-    const { title, text } = buildWatchdogSlackMessage({
+  let renderedMessage: { readonly title: string; readonly text: string } | undefined;
+  if (shouldNotify || params.skipSlackNotify) {
+    const built = buildWatchdogSlackMessage({
       mode: params.mode,
       ...(params.slotLabel ? { slotLabel: params.slotLabel } : {}),
       report,
       healed,
       anomalies: freshAnomalies.map((a) => a.line),
     });
-    const ok = params.sendSlackOverride
-      ? await params.sendSlackOverride({ title, text })
-      : (
-          await sendSlackNotification({
-            secrets: params.secrets,
-            title,
-            text,
-            ...(params.slackThreadsFile ? { slackThreadsFile: params.slackThreadsFile } : {}),
-            nowIso,
-          })
-        ).ok;
-    sentSlack = ok;
-    if (ok) {
-      for (const item of freshAnomalies) {
-        state.anomalyNotifiedAt[item.key] = nowMs;
-      }
-      if (params.mode === "heartbeat" && params.slotKey) {
-        state.heartbeatSlots[params.slotKey] = nowIso;
+    renderedMessage = built;
+    if (shouldNotify && !params.skipSlackNotify) {
+      const ok = params.sendSlackOverride
+        ? await params.sendSlackOverride(built)
+        : (
+            await sendSlackNotification({
+              secrets: params.secrets,
+              title: built.title,
+              text: built.text,
+              ...(params.slackThreadsFile ? { slackThreadsFile: params.slackThreadsFile } : {}),
+              nowIso,
+            })
+          ).ok;
+      sentSlack = ok;
+      if (ok) {
+        for (const item of freshAnomalies) {
+          state.anomalyNotifiedAt[item.key] = nowMs;
+        }
+        if (params.mode === "heartbeat" && params.slotKey) {
+          state.heartbeatSlots[params.slotKey] = nowIso;
+        }
       }
     }
   }
@@ -2184,6 +2190,7 @@ export const runLinearHealthWatchdog = async (params: {
     sentSlack,
     healed,
     reconcileIssueKeys,
+    ...(renderedMessage ? { message: renderedMessage } : {}),
     summary: `${params.mode}:active=${report.counts.totalActive},healed=${healed.length},anomalies=${freshAnomalies.length},slack=${sentSlack ? "sent" : "silent"}`,
   };
 };

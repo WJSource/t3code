@@ -1449,6 +1449,50 @@ const make = Effect.gen(function* () {
     }
   });
 
+  const runWatchdogNow = Effect.fn("ReceiverService.runWatchdogNow")(function* () {
+    const secrets = loadSecretsFromDisk(storePaths);
+    if (!secrets.linear_api_key) {
+      return {
+        ok: false,
+        title: "Linear 巡检未就绪",
+        text: "缺少 Linear API Key（linear_api_key），无法执行巡检。",
+      };
+    }
+    const now = yield* Clock.currentTimeMillis;
+    const stateFile = NodePath.join(storePaths.automationsDir, "watchdog-state.json");
+    const runningKeys = new Set<string>(inFlightIssues);
+    for (const lease of Object.values(readActiveLeases(storePaths, now))) {
+      if (lease.issueKey) runningKeys.add(lease.issueKey);
+    }
+
+    const res = yield* Effect.tryPromise({
+      try: () =>
+        runLinearHealthWatchdog({
+          secrets,
+          runningIssueKeys: runningKeys,
+          mode: "heartbeat",
+          slotLabel: "手动触发",
+          stateFile,
+          skipSlackNotify: true,
+          nowMs: now,
+        }),
+      catch: (cause) => new ReceiverOperationError({ cause }),
+    });
+
+    if (res.reconcileIssueKeys.length > 0) {
+      for (const issueKey of res.reconcileIssueKeys) {
+        clearReconcileIdemForIssue(issueKey);
+      }
+      yield* reconcileLinearOnce().pipe(Effect.ignore);
+    }
+
+    return {
+      ok: res.ok,
+      title: res.message?.title ?? "Linear 巡检汇总（手动触发）",
+      text: res.message?.text ?? res.summary,
+    };
+  });
+
   return ReceiverService.of({
     health: Effect.fn("ReceiverService.health")(() =>
       Effect.sync(() => {
@@ -1696,6 +1740,7 @@ const make = Effect.gen(function* () {
             },
             threadId,
           ),
+        runWatchdogNow: () => runWatchdogNow(),
       }).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("SlackAgentBridge background loop stopped", { cause }),

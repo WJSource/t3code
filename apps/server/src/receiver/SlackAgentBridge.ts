@@ -59,6 +59,11 @@ export const stripSlackBotMention = (text: string): string =>
     .replace(/\s*<@[A-Z0-9]+>\s*/gu, " ")
     .trim();
 
+export const isSlackWatchdogCommand = (prompt: string): boolean => {
+  const normalized = prompt.trim().replace(/[。！!？?]+$/u, "");
+  return /^(\/?watchdog|巡检|立即巡检|手动巡检|自检|立即自检)$/iu.test(normalized);
+};
+
 export const parseAllowedSlackUsers = (raw?: string): ReadonlySet<string> => {
   const source = raw?.trim() || DEFAULT_ALLOWED_SLACK_USERS;
   const ids = source
@@ -277,6 +282,10 @@ export interface SlackAgentBridgeDeps {
     title: string,
   ) => Effect.Effect<ProjectId, Error>;
   readonly getThreadUrl: (threadId: string) => string | null;
+  readonly runWatchdogNow?: () => Effect.Effect<
+    { readonly ok: boolean; readonly title: string; readonly text: string },
+    Error
+  >;
 }
 
 const trySlack = <A>(thunk: () => Promise<A>): Effect.Effect<A, SlackBridgeError> =>
@@ -305,6 +314,54 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
           dispatcher,
         ),
       ).pipe(Effect.ignore);
+
+      if (isSlackWatchdogCommand(prompt) && deps.runWatchdogNow) {
+        const res = yield* deps.runWatchdogNow().pipe(
+          Effect.catch((err) =>
+            Effect.succeed({
+              ok: false,
+              title: "Linear 巡检失败",
+              text: err instanceof Error ? err.message : String(err),
+            }),
+          ),
+        );
+        yield* trySlack(() =>
+          slackApiPost(
+            "chat.postMessage",
+            config.botToken,
+            {
+              channel,
+              thread_ts: replyThreadTs,
+              text: `*${res.title}*\n${res.text}`,
+            },
+            dispatcher,
+          ),
+        ).pipe(Effect.ignore);
+        yield* trySlack(() =>
+          slackApiPost(
+            "reactions.remove",
+            config.botToken,
+            { channel, timestamp: event.ts!, name: "eyes" },
+            dispatcher,
+          ),
+        ).pipe(Effect.ignore);
+        yield* trySlack(() =>
+          slackApiPost(
+            "reactions.add",
+            config.botToken,
+            {
+              channel,
+              timestamp: event.ts!,
+              name: res.ok ? "white_check_mark" : "x",
+            },
+            dispatcher,
+          ),
+        ).pipe(Effect.ignore);
+        if (dispatcher) {
+          yield* trySlack(() => dispatcher.close()).pipe(Effect.ignore);
+        }
+        return;
+      }
 
       const existing = readSlackThreadMap(threadMapFile)[threadKey];
       const runUuid = NodeCrypto.randomUUID();

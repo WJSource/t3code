@@ -9,6 +9,7 @@ import {
   buildSlackAgentPrompt,
   formatSlackAgentReply,
   isAllowedSlackAgentEvent,
+  isSlackWatchdogCommand,
   parseAllowedSlackUsers,
   resolveDefaultSlackChannelId,
   resolveSlackWorkspaceCwd,
@@ -1203,6 +1204,28 @@ action:
     expect(silentRes.ok).toBe(true);
     expect(silentRes.sentSlack).toBe(false);
     expect(silentRes.summary).toContain("slack=silent");
+
+    const manualRes = await runLinearHealthWatchdog({
+      secrets: {},
+      runningIssueKeys: new Set(["LAB-701"]),
+      mode: "heartbeat",
+      slotLabel: "手动触发",
+      skipSlackNotify: true,
+      stateFile: NodePath.join(dir, "watchdog-state-manual.json"),
+      nowMs,
+      issuesOverride: [issues[0]!],
+    });
+    expect(manualRes.ok).toBe(true);
+    expect(manualRes.sentSlack).toBe(false);
+    expect(manualRes.message?.title).toContain("手动触发");
+    expect(manualRes.message?.text).toContain("运行中 1");
+
+    expect(isSlackWatchdogCommand("巡检")).toBe(true);
+    expect(isSlackWatchdogCommand("立即巡检！")).toBe(true);
+    expect(isSlackWatchdogCommand("/watchdog")).toBe(true);
+    expect(isSlackWatchdogCommand("自检")).toBe(true);
+    expect(isSlackWatchdogCommand("帮我巡检一下 LAB-516 为什么失败")).toBe(false);
+    expect(isSlackWatchdogCommand("查一下 ADP-150 状态")).toBe(false);
   });
 
   it("formats in-place Linear run status comments for running, completed, and failed states", () => {
