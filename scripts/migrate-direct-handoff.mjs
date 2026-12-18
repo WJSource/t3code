@@ -179,22 +179,28 @@ for (const fileName of ruleFiles) {
     }
     if (rule.id === "local-review") {
       rule.action.on_success = { enqueue_rule: "route-review" };
+      if ((rule.action?.timeout_s ?? 0) < 3600) {
+        rule.action.timeout_s = 3600;
+      }
+      if (rule.action?.provider === "devin-acp" && rule.action?.model === "swe-2-1-medium") {
+        rule.action.model = "swe-2-1-low";
+      }
     }
     if (rule.action?.on_failure?.remove_label === "!running") {
       delete rule.action.on_failure.remove_label;
     }
-    if (rule.id === "delegate-plan" && (rule.action?.timeout_s ?? 0) < 1500) {
-      rule.action.timeout_s = 1500;
+    if (rule.id === "delegate-plan" && (rule.action?.timeout_s ?? 0) < 3600) {
+      rule.action.timeout_s = 3600;
     }
-    if (rule.id === "delegate-implement" && (rule.action?.timeout_s ?? 0) < 2700) {
-      rule.action.timeout_s = 2700;
+    if (rule.id === "delegate-implement" && (rule.action?.timeout_s ?? 0) < 7200) {
+      rule.action.timeout_s = 7200;
     }
     if (rule.id === "delegate-implement-art") {
-      if ((rule.action?.timeout_s ?? 0) < 3600) {
-        rule.action.timeout_s = 3600;
+      if ((rule.action?.timeout_s ?? 0) < 7200) {
+        rule.action.timeout_s = 7200;
       }
-      if (rule.action?.type === "remote_target" && (rule.action.lease_ttl_s ?? 0) < 3600) {
-        rule.action.lease_ttl_s = 3600;
+      if (rule.action?.type === "remote_target" && (rule.action.lease_ttl_s ?? 0) < 7200) {
+        rule.action.lease_ttl_s = 7200;
       }
     }
     if (rule.action?.type === "thread" || rule.action?.type === "remote_target") {
@@ -302,13 +308,13 @@ const humanDecisionRule = {
   action: {
     type: "thread",
     provider: "devin-acp",
-    model: "swe-2-1-medium",
+    model: "swe-2-1-low",
     runtime_mode: "full-access",
     workspace: "readonly_repo",
     prompt_file: humanDecisionPromptRel,
     auto_archive_thread: false,
     auto_set_in_progress: false,
-    timeout_s: 300,
+    timeout_s: 600,
     on_success: {
       enqueue_rule: "dingtalk-blocked-notify",
     },
