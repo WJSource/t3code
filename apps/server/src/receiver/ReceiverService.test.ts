@@ -6,10 +6,14 @@ import * as NodePath from "node:path";
 import { afterEach, describe, expect, it } from "@effect/vitest";
 
 import {
+  buildSlackAgentPrompt,
   formatSlackAgentReply,
   isAllowedSlackAgentEvent,
   parseAllowedSlackUsers,
+  resolveDefaultSlackChannelId,
+  resolveSlackWorkspaceCwd,
   stripSlackBotMention,
+  writeSlackThreadBinding,
 } from "./SlackAgentBridge.ts";
 import {
   matchRule,
@@ -836,5 +840,125 @@ action:
     expect(formatted).toContain("*已完成*");
     expect(formatted).toContain("<http://192.168.0.11/mr/12|MR !12>");
     expect(formatted).toContain("<http://127.0.0.1:3873/threads/env/t1|在 T3 Code 查看完整会话>");
+  });
+
+  it("routes Slack Agent workspaces by repo alias, injects read-only guardrail, and resolves default channel", () => {
+    const base = makeTempBase();
+    const threadsFile = NodePath.join(base, "slack-threads.json");
+    writeSlackThreadBinding(threadsFile, "C0OLD111:1700.1", {
+      threadId: "t-old",
+      updatedAt: "2026-12-18T10:00:00.000Z",
+    });
+    writeSlackThreadBinding(threadsFile, "C0NEW222:1700.2", {
+      threadId: "t-new",
+      updatedAt: "2026-12-18T12:00:00.000Z",
+    });
+    expect(resolveDefaultSlackChannelId({}, threadsFile)).toBe("C0NEW222");
+    expect(resolveDefaultSlackChannelId({ slack_channel_id: "C0EXPLICIT" }, threadsFile)).toBe(
+      "C0EXPLICIT",
+    );
+
+    const reposConfig: ReceiverReposConfig = {
+      gitlab_base: "http://192.168.0.11",
+      default_workspace: "/tmp/default-ws",
+      aliases: {
+        三波守线: {
+          gitlab_path: "autoai/three-wave-td",
+          local_path: "/repos/three-wave-td",
+          default_branch: "master",
+        },
+      },
+    };
+    expect(
+      resolveSlackWorkspaceCwd({
+        prompt: "帮我看一下三波守线最近编译报错",
+        reposConfig,
+        defaultCwd: "/tmp/default-ws",
+        pathExists: (p) => p === "/repos/three-wave-td",
+      }),
+    ).toEqual({ cwd: "/repos/three-wave-td", matchedRepo: "autoai/three-wave-td" });
+    expect(
+      resolveSlackWorkspaceCwd({
+        prompt: "随便问个问题",
+        reposConfig,
+        defaultCwd: "/tmp/default-ws",
+        pathExists: () => false,
+      }),
+    ).toEqual({ cwd: "/tmp/default-ws", matchedRepo: null });
+
+    const firstTurn = buildSlackAgentPrompt({
+      prompt: "查一下日志",
+      isFollowUp: false,
+      matchedRepo: "autoai/three-wave-td",
+    });
+    expect(firstTurn).toContain("默认只读模式");
+    expect(firstTurn).toContain("autoai/three-wave-td");
+    expect(buildSlackAgentPrompt({ prompt: "按方案 1 执行", isFollowUp: true })).toBe(
+      "按方案 1 执行",
+    );
+  });
+
+  it("narrows dotmail forwarding to skip routine child In Review/Done and git-permission Blocked", () => {
+    const nowMs = Date.parse("2026-12-18T12:00:00.000Z");
+    expect(
+      shouldSkipDotmailEvent({
+        issue: {
+          identifier: "LAB-601",
+          stateName: "In Review",
+          description: "普通子单",
+          labels: ["!bug-fix", "!review", "!milestone-auto"],
+          parentIdentifier: "LAB-600",
+        },
+        dedupeMap: {},
+        nowMs,
+      }),
+    ).toEqual({
+      skip: true,
+      reason: "skipped:routine_child_state_local",
+      dedupeKey: "LAB-601:In Review",
+    });
+
+    expect(
+      shouldSkipDotmailEvent({
+        issue: {
+          identifier: "LAB-602",
+          stateName: "Blocked",
+          description: "Git 权限受限",
+          labels: ["!bug-fix", "!git-permission-denied"],
+        },
+        dedupeMap: {},
+        nowMs,
+      }),
+    ).toEqual({
+      skip: true,
+      reason: "skipped:git_permission_local_recheck",
+      dedupeKey: "LAB-602:Blocked",
+    });
+
+    expect(
+      shouldSkipDotmailEvent({
+        issue: {
+          identifier: "LAB-600",
+          stateName: "Done",
+          description: "里程碑父单",
+          labels: ["!gameplay", "!milestone-auto"],
+        },
+        dedupeMap: {},
+        nowMs,
+      }).skip,
+    ).toBe(false);
+
+    expect(
+      shouldSkipDotmailEvent({
+        issue: {
+          identifier: "LAB-603",
+          stateName: "Triage",
+          description: "新需求",
+          labels: [],
+        },
+        dedupeMap: {},
+        nowMs,
+      }).skip,
+    ).toBe(false);
   });
 });

@@ -318,7 +318,7 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const resolveThreadUrlForEvent = (
+  const resolveThreadIdForEvent = (
     event: NormalizedEvent,
     overrideThreadId?: string,
   ): string | null => {
@@ -332,6 +332,14 @@ const make = Effect.gen(function* () {
       const anyRun = assistRun ?? recent.find((r) => r.issueKey === issueKey && r.threadId);
       threadId = anyRun?.threadId;
     }
+    return threadId ?? null;
+  };
+
+  const resolveThreadUrlForEvent = (
+    event: NormalizedEvent,
+    overrideThreadId?: string,
+  ): string | null => {
+    const threadId = resolveThreadIdForEvent(event, overrideThreadId);
     if (!threadId) return null;
     const baseUrl =
       process.env.T3_PUBLIC_URL?.trim() ||
@@ -425,7 +433,9 @@ const make = Effect.gen(function* () {
               dedupeFile: NodePath.join(storePaths.automationsDir, "dingtalk-dedupe.json"),
               nowIso: notifyNow,
               reposConfig: loadReposConfigFromDisk(storePaths),
+              threadId: resolveThreadIdForEvent(event, failedThreadId),
               threadUrl: resolveThreadUrlForEvent(event, failedThreadId),
+              slackThreadsFile: NodePath.join(storePaths.automationsDir, "slack-threads.json"),
             },
           ),
         catch: (cause) => new ReceiverOperationError({ cause }),
@@ -452,7 +462,9 @@ const make = Effect.gen(function* () {
             dotmailDedupeFile: NodePath.join(storePaths.automationsDir, "dotmail-dedupe.json"),
             nowIso: startedAt,
             reposConfig: loadReposConfigFromDisk(storePaths),
+            threadId: resolveThreadIdForEvent(event),
             threadUrl: resolveThreadUrlForEvent(event),
+            slackThreadsFile: NodePath.join(storePaths.automationsDir, "slack-threads.json"),
           }),
         catch: (cause) => new ReceiverOperationError({ cause }),
       }).pipe(

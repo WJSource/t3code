@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { CommandId, MessageId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -14,8 +15,14 @@ import * as Undici from "undici";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
-import { loadSecretsFromDisk, type ReceiverSecrets, type RuleStorePaths } from "./ruleStore.ts";
-import { buildT3ThreadUrl } from "./scriptActions.ts";
+import { resolveRepoForText } from "./matcher.ts";
+import {
+  loadReposConfigFromDisk,
+  loadSecretsFromDisk,
+  type ReceiverSecrets,
+  type RuleStorePaths,
+} from "./ruleStore.ts";
+import type { ReceiverReposConfig } from "./types.ts";
 
 class SlackBridgeError extends Schema.TaggedError<SlackBridgeError>()("SlackBridgeError", {
   cause: Schema.Defect(),
@@ -40,9 +47,10 @@ export interface SlackEventPayload {
   readonly thread_ts?: string;
 }
 
-interface SlackThreadBinding {
-  readonly projectId: string;
+export interface SlackThreadBinding {
+  readonly projectId?: string;
   readonly threadId: string;
+  readonly updatedAt?: string;
 }
 
 export const stripSlackBotMention = (text: string): string =>
@@ -139,7 +147,7 @@ export const resolveSlackBridgeConfig = (
   };
 };
 
-const readSlackThreadMap = (filePath: string): Record<string, SlackThreadBinding> => {
+export const readSlackThreadMap = (filePath: string): Record<string, SlackThreadBinding> => {
   if (!NodeFS.existsSync(filePath)) return {};
   try {
     const parsed = JSON.parse(NodeFS.readFileSync(filePath, "utf8")) as unknown;
@@ -151,14 +159,17 @@ const readSlackThreadMap = (filePath: string): Record<string, SlackThreadBinding
   }
 };
 
-const writeSlackThreadBinding = (
+export const writeSlackThreadBinding = (
   filePath: string,
   key: string,
   binding: SlackThreadBinding,
 ): void => {
   try {
     const current = readSlackThreadMap(filePath);
-    current[key] = binding;
+    current[key] = {
+      ...binding,
+      updatedAt: binding.updatedAt ?? DateTime.formatIso(DateTime.nowUnsafe()),
+    };
     NodeFS.mkdirSync(NodePath.dirname(filePath), { recursive: true });
     const tmp = `${filePath}.tmp`;
     NodeFS.writeFileSync(tmp, `${JSON.stringify(current, null, 2)}\n`, "utf8");
@@ -166,6 +177,74 @@ const writeSlackThreadBinding = (
   } catch {
     // Non-fatal persistence error; in-memory thread still works.
   }
+};
+
+export const resolveDefaultSlackChannelId = (
+  secrets: ReceiverSecrets,
+  slackThreadsFile?: string,
+): string | null => {
+  const configured =
+    secrets.slack_channel_id?.trim() || readKeychainGeneric("t3code-slack-channel-id") || "";
+  if (configured) return configured;
+  if (!slackThreadsFile) return null;
+  const entries = Object.entries(readSlackThreadMap(slackThreadsFile)).filter(([key]) =>
+    /^[CG][A-Z0-9]+:/u.test(key),
+  );
+  if (entries.length === 0) return null;
+  entries.sort((a, b) => (a[1].updatedAt ?? "").localeCompare(b[1].updatedAt ?? ""));
+  const latestKey = entries.at(-1)?.[0] ?? "";
+  const channelId = latestKey.split(":")[0]?.trim();
+  return channelId || null;
+};
+
+const KNOWN_LOCAL_REPO_FALLBACKS: ReadonlyArray<{
+  readonly patterns: ReadonlyArray<RegExp>;
+  readonly label: string;
+  readonly candidates: ReadonlyArray<string>;
+}> = [
+  {
+    patterns: [/\bt3code\b/iu, /t3\s*code/iu],
+    label: "WJSource/t3code",
+    candidates: ["/Volumes/wjdata/Devin/Workers/worker-1/repos/t3code", "/Users/wjai/work/t3code"],
+  },
+];
+
+export const resolveSlackWorkspaceCwd = (params: {
+  readonly prompt: string;
+  readonly reposConfig: ReceiverReposConfig;
+  readonly defaultCwd: string;
+  readonly pathExists?: (path: string) => boolean;
+}): { readonly cwd: string; readonly matchedRepo: string | null } => {
+  const exists = params.pathExists ?? ((p: string) => NodeFS.existsSync(p));
+  const aliasMatch = resolveRepoForText(params.prompt, params.reposConfig);
+  if (aliasMatch && exists(aliasMatch.local_path)) {
+    return { cwd: aliasMatch.local_path, matchedRepo: aliasMatch.gitlab_path };
+  }
+  for (const fallback of KNOWN_LOCAL_REPO_FALLBACKS) {
+    if (fallback.patterns.some((re) => re.test(params.prompt))) {
+      const found = fallback.candidates.find((candidate) => exists(candidate));
+      if (found) {
+        return { cwd: found, matchedRepo: fallback.label };
+      }
+    }
+  }
+  return { cwd: params.defaultCwd, matchedRepo: null };
+};
+
+export const buildSlackAgentPrompt = (params: {
+  readonly prompt: string;
+  readonly isFollowUp: boolean;
+  readonly matchedRepo?: string | null;
+}): string => {
+  if (params.isFollowUp) return params.prompt;
+  const repoLine = params.matchedRepo ? `已自动定位工作区仓库：${params.matchedRepo}。\n` : "";
+  return [
+    "【Slack 本机 SWE 2.1 对话约束】",
+    `${repoLine}默认只读模式：先查代码、查日志、分析原因或给出方案，不要修改文件、切换分支、提交代码或创建 MR；只有当用户明确要求「修改/修复/实现/提交/提 MR」时，才执行代码改动。回答请简洁直接，便于在 Slack 线程阅读。`,
+    "",
+    "用户消息：",
+    params.prompt,
+  ].join("\n");
 };
 
 const slackApiPost = async (
@@ -237,26 +316,39 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
       let runId: ReturnType<typeof Object> | null = null;
 
       if (existing) {
-        projectId = ProjectId.make(existing.projectId);
         threadId = ThreadId.make(existing.threadId);
         yield* deps.orchestrator.dispatch({
           type: "message.dispatch",
           commandId,
           threadId,
           messageId,
-          text: prompt,
+          text: buildSlackAgentPrompt({ prompt, isFollowUp: true }),
           attachments: [],
           dispatchMode: { type: "start_immediately" },
           createdBy: "user",
           creationSource: "server",
         });
         const projection = yield* deps.orchestrator.getThreadProjection(threadId);
+        projectId = existing.projectId
+          ? ProjectId.make(existing.projectId)
+          : projection.thread.projectId;
+        if (!existing.projectId) {
+          writeSlackThreadBinding(threadMapFile, threadKey, { projectId, threadId });
+        }
         const run = projection.runs.find((r) => r.userMessageId === messageId);
         runId = run?.id ?? projection.runs.at(-1)?.id ?? null;
       } else {
+        const reposConfig = loadReposConfigFromDisk(deps.storePaths);
+        const resolvedWorkspace = resolveSlackWorkspaceCwd({
+          prompt,
+          reposConfig,
+          defaultCwd: config.workspaceCwd,
+        });
         projectId = yield* deps.resolveOrBootstrapProject(
-          config.workspaceCwd,
-          "Slack SWE 2.1 Agent",
+          resolvedWorkspace.cwd,
+          resolvedWorkspace.matchedRepo
+            ? `Slack Agent (${resolvedWorkspace.matchedRepo})`
+            : "Slack SWE 2.1 Agent",
         );
         threadId = ThreadId.make(`slack:${runUuid.slice(0, 12)}`);
         const title = `[Slack] ${prompt.replace(/\s+/gu, " ").slice(0, 56)}`;
@@ -275,7 +367,11 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
           workspaceStrategy: { type: "root" },
           initialMessage: {
             messageId,
-            text: prompt,
+            text: buildSlackAgentPrompt({
+              prompt,
+              isFollowUp: false,
+              matchedRepo: resolvedWorkspace.matchedRepo,
+            }),
             attachments: [],
           },
           createdBy: "user",
@@ -290,7 +386,7 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
         runId = run?.id ?? launched.projection.runs.at(-1)?.id ?? null;
       }
 
-      const threadUrl = deps.getThreadUrl(threadId) ?? buildT3ThreadUrl({});
+      const threadUrl = deps.getThreadUrl(threadId);
       if (!runId) {
         yield* trySlack(() =>
           slackApiPost(
@@ -329,11 +425,12 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
       const replyText =
         assistantMessages.map((m) => m.text.trim()).join("\n\n") || fallbackAssistant?.text || "";
 
+      const failed = !waited.timedOut && waited.run?.status !== "completed";
       const slackText = formatSlackAgentReply({
         replyText,
         threadUrl,
         timedOut: waited.timedOut,
-        failed: !waited.timedOut && waited.run?.status !== "completed",
+        failed,
       });
 
       yield* trySlack(() =>
@@ -344,6 +441,28 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
             channel,
             thread_ts: replyThreadTs,
             text: slackText,
+          },
+          dispatcher,
+        ),
+      ).pipe(Effect.ignore);
+
+      yield* trySlack(() =>
+        slackApiPost(
+          "reactions.remove",
+          config.botToken,
+          { channel, timestamp: event.ts!, name: "eyes" },
+          dispatcher,
+        ),
+      ).pipe(Effect.ignore);
+
+      yield* trySlack(() =>
+        slackApiPost(
+          "reactions.add",
+          config.botToken,
+          {
+            channel,
+            timestamp: event.ts!,
+            name: waited.timedOut || failed ? "x" : "white_check_mark",
           },
           dispatcher,
         ),

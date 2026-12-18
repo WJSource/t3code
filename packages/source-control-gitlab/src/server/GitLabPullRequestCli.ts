@@ -2205,7 +2205,7 @@ export const make = Effect.gen(function* () {
           ),
           // One failed read costs its own rows their counts, not every other read's on the page.
           Effect.catchIf(isOptionalReadFailure, (cause) =>
-            Effect.logWarning("GitLab merge request line count read failed", {
+            Effect.logDebug("GitLab merge request line count read failed", {
               repository: read.repository,
               reason: cause._tag,
             }).pipe(Effect.as([])),

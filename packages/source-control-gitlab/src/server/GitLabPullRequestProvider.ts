@@ -262,7 +262,7 @@ export const make = Effect.gen(function* () {
   const listStates = (input: Parameters<typeof cli.getListStates>[0]) =>
     cli.getListStates(input).pipe(
       Effect.catch((error) =>
-        Effect.logWarning("GitLab merge request approval and pipeline read failed", {
+        Effect.logDebug("GitLab merge request approval and pipeline read failed", {
           repository: input.repository,
           reason: error._tag,
         }).pipe(Effect.as<ReadonlyMap<number, GitLabMergeRequestListState>>(new Map())),

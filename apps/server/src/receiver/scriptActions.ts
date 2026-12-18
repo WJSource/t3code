@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as Undici from "undici";
 import {
   commentOnLinearIssue,
   createLinearIssue,
@@ -16,6 +17,7 @@ import {
 } from "./linearClient.ts";
 import { resolveRepoForText } from "./matcher.ts";
 import type { ReceiverSecrets } from "./ruleStore.ts";
+import { resolveDefaultSlackChannelId, writeSlackThreadBinding } from "./SlackAgentBridge.ts";
 import type {
   NormalizedEvent,
   NormalizedIssue,
@@ -253,18 +255,42 @@ export const sanitizeTextForDotmail = (text: string, maxLen = 1500): string => {
   return clean;
 };
 
+const PARENT_COORDINATION_LABELS = new Set(["!gameplay", "!game-system"]);
+
 export const shouldSkipDotmailEvent = (params: {
-  readonly issue: Pick<NormalizedIssue, "identifier" | "stateName" | "description">;
+  readonly issue: Pick<NormalizedIssue, "identifier" | "stateName" | "description"> & {
+    readonly labels?: ReadonlyArray<string>;
+    readonly parentId?: string;
+    readonly parentIdentifier?: string;
+  };
   readonly dedupeMap: Readonly<Record<string, string>>;
   readonly nowMs: number;
   readonly cooldownMs?: number;
 }): { readonly skip: boolean; readonly reason?: string; readonly dedupeKey: string } => {
+  const stateLower = params.issue.stateName.trim().toLowerCase();
   const dedupeKey = `${params.issue.identifier}:${params.issue.stateName}`;
-  if (
-    DOT_CREATED_MARKER_RE.test(params.issue.description) &&
-    params.issue.stateName.trim().toLowerCase() === "backlog"
-  ) {
+  if (DOT_CREATED_MARKER_RE.test(params.issue.description) && stateLower === "backlog") {
     return { skip: true, reason: "skipped:dot_created_backlog", dedupeKey };
+  }
+  const labels = params.issue.labels;
+  if (labels) {
+    if (stateLower === "blocked" && labels.includes("!git-permission-denied")) {
+      return { skip: true, reason: "skipped:git_permission_local_recheck", dedupeKey };
+    }
+    if (stateLower === "in review" || stateLower === "done") {
+      const isParentOrMilestone =
+        labels.some((l) => PARENT_COORDINATION_LABELS.has(l)) ||
+        isMilestoneParentIssue({
+          labels,
+          ...(params.issue.parentId !== undefined ? { parentId: params.issue.parentId } : {}),
+          ...(params.issue.parentIdentifier !== undefined
+            ? { parentIdentifier: params.issue.parentIdentifier }
+            : {}),
+        });
+      if (!isParentOrMilestone) {
+        return { skip: true, reason: "skipped:routine_child_state_local", dedupeKey };
+      }
+    }
   }
   const cooldownMs = params.cooldownMs ?? DOTMAIL_COOLDOWN_MS;
   const lastIso = params.dedupeMap[dedupeKey];
@@ -523,6 +549,107 @@ const resolveSlackWebhookUrl = (secrets: ReceiverSecrets): string | null =>
   secrets.slack_webhook_url?.trim() ||
   resolveKeychainGeneric("t3code-slack-webhook-url", "default") ||
   null;
+
+const resolveSlackBotToken = (secrets: ReceiverSecrets): string | null =>
+  secrets.slack_bot_token?.trim() ||
+  resolveKeychainGeneric("t3code-slack-bot-token", "default") ||
+  null;
+
+const sendSlackBotMessage = async (params: {
+  readonly token: string;
+  readonly channel: string;
+  readonly proxy?: string;
+  readonly title: string;
+  readonly text: string;
+}): Promise<{ readonly ok: boolean; readonly channel?: string; readonly ts?: string }> => {
+  const dispatcher = params.proxy ? new Undici.ProxyAgent(params.proxy) : undefined;
+  try {
+    const res = await Undici.fetch("https://slack.com/api/chat.postMessage", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        Authorization: `Bearer ${params.token}`,
+      },
+      body: JSON.stringify({
+        channel: params.channel,
+        text: markdownToSlackMrkdwn(params.title, params.text),
+      }),
+      ...(dispatcher ? { dispatcher } : {}),
+    });
+    const data = (await res.json()) as {
+      readonly ok?: boolean;
+      readonly channel?: string;
+      readonly ts?: string;
+    };
+    if (res.ok && data.ok === true) {
+      return {
+        ok: true,
+        ...(typeof data.channel === "string" ? { channel: data.channel } : {}),
+        ...(typeof data.ts === "string" ? { ts: data.ts } : {}),
+      };
+    }
+    return { ok: false };
+  } catch {
+    return { ok: false };
+  } finally {
+    if (dispatcher) {
+      await dispatcher.close().catch(() => undefined);
+    }
+  }
+};
+
+const sendSlackNotification = async (params: {
+  readonly secrets: ReceiverSecrets;
+  readonly title: string;
+  readonly text: string;
+  readonly slackThreadsFile?: string;
+  readonly bindThreadId?: string | null;
+  readonly nowIso?: string;
+}): Promise<{ readonly attempted: boolean; readonly ok: boolean; readonly bound: boolean }> => {
+  const proxyUrl = params.secrets.dotmail_proxy_url?.trim() || "http://127.0.0.1:7890";
+  const botToken = resolveSlackBotToken(params.secrets);
+  const channelId = botToken
+    ? resolveDefaultSlackChannelId(params.secrets, params.slackThreadsFile)
+    : null;
+  if (botToken && channelId) {
+    const bodyText = params.bindThreadId
+      ? `${params.text}\n\n_可直接在本消息线程回复 \`@T3 Code Notifier <指示>\` 续跑该会话_`
+      : params.text;
+    const posted = await sendSlackBotMessage({
+      token: botToken,
+      channel: channelId,
+      proxy: proxyUrl,
+      title: params.title,
+      text: bodyText,
+    });
+    if (posted.ok) {
+      let bound = false;
+      if (params.bindThreadId && params.slackThreadsFile && posted.ts) {
+        writeSlackThreadBinding(
+          params.slackThreadsFile,
+          `${posted.channel ?? channelId}:${posted.ts}`,
+          {
+            threadId: params.bindThreadId,
+            ...(params.nowIso ? { updatedAt: params.nowIso } : {}),
+          },
+        );
+        bound = true;
+      }
+      return { attempted: true, ok: true, bound };
+    }
+  }
+  const slackWebhookUrl = resolveSlackWebhookUrl(params.secrets);
+  if (slackWebhookUrl) {
+    const sent = await sendSlackWebhook({
+      url: slackWebhookUrl,
+      proxy: proxyUrl,
+      title: params.title,
+      text: params.text,
+    });
+    return { attempted: true, ok: sent, bound: false };
+  }
+  return { attempted: Boolean(botToken && channelId), ok: false, bound: false };
+};
 
 const sendSlackWebhook = async (params: {
   readonly url: string;
@@ -1564,7 +1691,9 @@ export const executeScriptAction = async (
     readonly dotmailDedupeFile?: string;
     readonly nowIso?: string;
     readonly reposConfig?: ReceiverReposConfig;
+    readonly threadId?: string | null;
     readonly threadUrl?: string | null;
+    readonly slackThreadsFile?: string;
   },
 ): Promise<ScriptActionResult> => {
   const linearAuth = event.linearAuth ?? secrets.linear_api_key;
@@ -1711,10 +1840,18 @@ export const executeScriptAction = async (
       );
 
     case "dingtalk_notify": {
-      const slackWebhookUrl = resolveSlackWebhookUrl(secrets);
+      const hasSlack =
+        Boolean(resolveSlackWebhookUrl(secrets)) ||
+        Boolean(
+          resolveSlackBotToken(secrets) &&
+          resolveDefaultSlackChannelId(secrets, options?.slackThreadsFile),
+        );
       const dingtalkWebhookUrl = secrets.dingtalk_webhook_url?.trim();
-      if (!slackWebhookUrl && !dingtalkWebhookUrl) {
-        return { ok: false, summary: "missing SLACK_WEBHOOK_URL or DINGTALK_WEBHOOK_URL" };
+      if (!hasSlack && !dingtalkWebhookUrl) {
+        return {
+          ok: false,
+          summary: "missing SLACK_BOT_TOKEN/SLACK_WEBHOOK_URL or DINGTALK_WEBHOOK_URL",
+        };
       }
       const issue = event.issue;
       if (!issue) return { ok: false, summary: "missing issue payload" };
@@ -1762,18 +1899,22 @@ export const executeScriptAction = async (
         threadUrl: options?.threadUrl ?? null,
         assistantReady: event.eventType === "chained_from:human-decision-assist",
       });
-      if (slackWebhookUrl) {
-        const proxyUrl = secrets.dotmail_proxy_url?.trim() || "http://127.0.0.1:7890";
-        const sent = await sendSlackWebhook({
-          url: slackWebhookUrl,
-          proxy: proxyUrl,
+      if (hasSlack) {
+        const res = await sendSlackNotification({
+          secrets,
           title,
           text,
+          ...(options?.slackThreadsFile ? { slackThreadsFile: options.slackThreadsFile } : {}),
+          ...(options?.threadId ? { bindThreadId: options.threadId } : {}),
+          ...(options?.nowIso ? { nowIso: options.nowIso } : {}),
         });
-        if (sent) {
+        if (res.ok) {
           recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
         }
-        return { ok: sent, summary: sent ? "slack_sent" : "slack_http_error" };
+        return {
+          ok: res.ok,
+          summary: res.ok ? (res.bound ? "slack_sent_bound" : "slack_sent") : "slack_http_error",
+        };
       }
       const sent = await sendDingTalkMarkdown(dingtalkWebhookUrl!, title, text);
       if (sent) {
@@ -1875,10 +2016,18 @@ export const executeScriptAction = async (
         return { ok: true, summary: "skipped:not_dot_notify" };
       }
 
-      const slackWebhookUrl = resolveSlackWebhookUrl(secrets);
+      const hasSlack =
+        Boolean(resolveSlackWebhookUrl(secrets)) ||
+        Boolean(
+          resolveSlackBotToken(secrets) &&
+          resolveDefaultSlackChannelId(secrets, options?.slackThreadsFile),
+        );
       const dingtalkWebhookUrl = secrets.dingtalk_webhook_url?.trim();
-      if (!slackWebhookUrl && !dingtalkWebhookUrl) {
-        return { ok: false, summary: "missing SLACK_WEBHOOK_URL or DINGTALK_WEBHOOK_URL" };
+      if (!hasSlack && !dingtalkWebhookUrl) {
+        return {
+          ok: false,
+          summary: "missing SLACK_BOT_TOKEN/SLACK_WEBHOOK_URL or DINGTALK_WEBHOOK_URL",
+        };
       }
 
       const dedupeKey = `dot-comment:${comment.id}`;
@@ -1915,18 +2064,18 @@ export const executeScriptAction = async (
         summary,
         ...(comment.url !== undefined ? { commentUrl: comment.url } : {}),
       });
-      if (slackWebhookUrl) {
-        const proxyUrl = secrets.dotmail_proxy_url?.trim() || "http://127.0.0.1:7890";
-        const sent = await sendSlackWebhook({
-          url: slackWebhookUrl,
-          proxy: proxyUrl,
+      if (hasSlack) {
+        const res = await sendSlackNotification({
+          secrets,
           title,
           text,
+          ...(options?.slackThreadsFile ? { slackThreadsFile: options.slackThreadsFile } : {}),
+          ...(options?.nowIso ? { nowIso: options.nowIso } : {}),
         });
-        if (sent) {
+        if (res.ok) {
           recordDingTalkDedupe(options?.dedupeFile, dedupeKey, options?.nowIso ?? "recorded");
         }
-        return { ok: sent, summary: sent ? "dot_slack_sent" : "slack_http_error" };
+        return { ok: res.ok, summary: res.ok ? "dot_slack_sent" : "slack_http_error" };
       }
       const sent = await sendDingTalkMarkdown(dingtalkWebhookUrl!, title, text);
       if (sent) {

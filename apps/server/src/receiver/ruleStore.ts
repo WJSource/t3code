@@ -27,6 +27,7 @@ export interface ReceiverSecrets {
   readonly slack_webhook_url?: string;
   readonly slack_app_token?: string;
   readonly slack_bot_token?: string;
+  readonly slack_channel_id?: string;
   readonly slack_allowed_users?: string;
   readonly slack_agent_model?: string;
   readonly slack_agent_cwd?: string;
@@ -209,6 +210,7 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
   const slackWebhookUrl = process.env.SLACK_WEBHOOK_URL ?? fromFile.slack_webhook_url;
   const slackAppToken = process.env.SLACK_APP_TOKEN ?? fromFile.slack_app_token;
   const slackBotToken = process.env.SLACK_BOT_TOKEN ?? fromFile.slack_bot_token;
+  const slackChannelId = process.env.SLACK_CHANNEL_ID ?? fromFile.slack_channel_id;
   const slackAllowedUsers = process.env.SLACK_ALLOWED_USERS ?? fromFile.slack_allowed_users;
   const slackAgentModel = process.env.SLACK_AGENT_MODEL ?? fromFile.slack_agent_model;
   const slackAgentCwd = process.env.SLACK_AGENT_CWD ?? fromFile.slack_agent_cwd;
@@ -241,6 +243,7 @@ export const loadSecretsFromDisk = (paths: RuleStorePaths): ReceiverSecrets => {
     ...(slackWebhookUrl !== undefined ? { slack_webhook_url: slackWebhookUrl } : {}),
     ...(slackAppToken !== undefined ? { slack_app_token: slackAppToken } : {}),
     ...(slackBotToken !== undefined ? { slack_bot_token: slackBotToken } : {}),
+    ...(slackChannelId !== undefined ? { slack_channel_id: slackChannelId } : {}),
     ...(slackAllowedUsers !== undefined ? { slack_allowed_users: slackAllowedUsers } : {}),
     ...(slackAgentModel !== undefined ? { slack_agent_model: slackAgentModel } : {}),
     ...(slackAgentCwd !== undefined ? { slack_agent_cwd: slackAgentCwd } : {}),
