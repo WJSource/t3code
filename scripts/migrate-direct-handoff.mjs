@@ -375,7 +375,8 @@ const HANDOFF_SNIPPETS_BY_RULE = {
 - 完成评审/验收后在 Linear 写明清晰结论（含 \`评审结论：Approve\` 或 \`评审结论：Request Changes\`），并立即结束 Turn：
   - **Approve**：保留 \`!review\` 标签不动，直接结束 Turn；T3 Code 会自动触发 \`route-review\` 在 CI 绿灯（及需要时的 \`!accepted\`）后去 WIP、合并 MR 并关单（无 MR 的父单会直接关单，需人工验收的会发钉钉提醒等 \`!accepted\`）。
   - **Request Changes（子单）**：使用**单次** Linear API 更新移除 \`!review\` 并添加 \`!implement\`。
-  - **未关单缺口 / 需人工裁决（防静默卡住）**：写明缺口与恢复条件后，保留 \`!review\` 并**必须将状态设为 \`Blocked\`**（自动触发钉钉提醒），严禁静默留在 \`In Progress\`。
+  - **Request Changes（带 \`!milestone-auto\` 的系统父单 · 已冻结设计内的漏项/缺陷自愈）**：若缺口明确属于**已冻结设计/技术契约内的漏项或缺陷**（不涉及改需求范围或设计冲突），且父单此前未反复打回 ≥2 次，**严禁转 \`Blocked\` 找人放行**；直接在 Linear 于本父单下创建 1 张修复子单（设 \`parentId\` = 本父单，继承 \`projectId\` / \`projectMilestoneId\` / \`!milestone-auto\`，状态直接设为 **\`Todo\`**，标签带 \`!bug-fix\` + \`!implement\` + \`!devin\` + \`!local-swe21\`，写明目标合入 \`integration/<parent-id>\` 与明确验收条件），同时移除本父单的 \`!review\`（保持 \`In Progress\`，待子单 \`Done\` 后由 \`parent-acceptance\` 自动重送父单进 \`!review\`）。
+  - **需人工裁决 / 范围冲突 / 反复打回 ≥2 次（防静默卡住）**：仅在需要改需求范围、存在设计冲突、缺权限或父单反复打回 ≥2 次时，写明缺口与恢复条件，保留 \`!review\` 并**必须将状态设为 \`Blocked\`**（自动触发钉钉提醒），严禁静默留在 \`In Progress\`。
 `,
 };
 

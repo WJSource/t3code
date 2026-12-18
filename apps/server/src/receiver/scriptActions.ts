@@ -316,8 +316,9 @@ export const buildDotmailMessage = (params: {
   lines.push(
     "--- Action Rules ---",
     "1. Pure Linear coordination (labels/comments/cross-issue summary): handle directly via Linear plugin.",
-    "2. Needs code change or internal investigation: check duplicates first, then create a linked issue in Backlog (never Todo) with repo alias, delivery label, acceptance criteria, source issue key, and `created-by: dot` in description.",
-    "3. Needs human decision, acceptance, or Backlog approval: reply to me AND post a short Linear comment on this issue starting with `[dot:notify-human]` (triggers DingTalk DM).",
+    "2. Bug-fix within frozen design/contract (no scope/design change): DO NOT wait for human approval or post `[dot:notify-human]`. Check duplicates first, then create the `!bug-fix` issue directly in `Todo` under the parent issue (`parentId`, inheriting `projectId`, `projectMilestoneId`, `!milestone-auto`) with labels `!bug-fix`, `!implement`, `!devin`, `!local-swe21` and `created-by: dot` in description; move the blocked parent back to `In Progress` without `!review` so it auto-re-enters `!review` when fixed.",
+    "3. New scope, design change, or non-bug-fix work: check duplicates first, then create a linked issue in Backlog (never Todo) with repo alias, delivery label, acceptance criteria, source issue key, and `created-by: dot` in description.",
+    "4. Needs human decision, acceptance, or Backlog approval (for item 3 only): reply to me AND post a short Linear comment on this issue starting with `[dot:notify-human]` (triggers DingTalk DM).",
   );
   return { subject, body: lines.join("\n") };
 };
