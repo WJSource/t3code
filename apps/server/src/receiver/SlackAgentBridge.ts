@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { CommandId, MessageId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -32,6 +33,9 @@ const DEFAULT_ALLOWED_SLACK_USERS = "U0C5DMDTQG5";
 const DEFAULT_SLACK_AGENT_MODEL = "swe-2-1-medium";
 const DEFAULT_SLACK_PROXY_URL = "http://127.0.0.1:7890";
 const SLACK_AGENT_TIMEOUT_MS = 15 * 60 * 1000;
+const SLACK_SOCKET_HELLO_TIMEOUT_MS = 15_000;
+const SLACK_SOCKET_IDLE_ROTATE_MS = 3 * 60 * 1000;
+const SLACK_SOCKET_CHECK_INTERVAL_MS = 15_000;
 const MAX_SLACK_REPLY_CHARS = 3500;
 const MAX_SEEN_EVENT_IDS = 500;
 
@@ -317,6 +321,7 @@ const trySlack = <A>(thunk: () => Promise<A>): Effect.Effect<A, SlackBridgeError
 export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effect<void> => {
   const threadMapFile = NodePath.join(deps.storePaths.automationsDir, "slack-threads.json");
   const seenEventIds = new Set<string>();
+  let loggedConnected = false;
 
   const handleSlackEvent = Effect.fn("SlackAgentBridge.handleSlackEvent")(
     function* (config: SlackBridgeConfig, event: SlackEventPayload) {
@@ -622,19 +627,29 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
         return;
       }
 
-      yield* Effect.logInfo("SlackAgentBridge connected to Slack Socket Mode", {
-        model: config.model,
-        allowedUsers: Array.from(config.allowedUsers),
-      });
+      if (!loggedConnected) {
+        loggedConnected = true;
+        yield* Effect.logInfo("SlackAgentBridge connected to Slack Socket Mode", {
+          model: config.model,
+          allowedUsers: Array.from(config.allowedUsers),
+        });
+      } else {
+        yield* Effect.logDebug("SlackAgentBridge rotated Slack Socket Mode connection");
+      }
 
       const queue: Array<SlackEventPayload> = [];
       let notifyQueue: (() => void) | null = null;
       let closed = false;
+      let sawHello = false;
+      const openedAt = yield* Clock.currentTimeMillis;
+      let lastActivityAt = openedAt;
 
       const ws = new Undici.WebSocket(wsUrl, dispatcher ? { dispatcher } : undefined);
 
       ws.addEventListener("message", (msgEvent) => {
         try {
+          // oxlint-disable-next-line effecttsgo/global-date -- websocket event handler activity timestamp
+          lastActivityAt = Date.now();
           const raw = typeof msgEvent.data === "string" ? msgEvent.data : String(msgEvent.data);
           const frame = JSON.parse(raw) as {
             readonly envelope_id?: string;
@@ -644,6 +659,10 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
               readonly event?: SlackEventPayload;
             };
           };
+          if (frame.type === "hello") {
+            sawHello = true;
+            return;
+          }
           if (frame.envelope_id && ws.readyState === Undici.WebSocket.OPEN) {
             ws.send(JSON.stringify({ envelope_id: frame.envelope_id }));
           }
@@ -681,10 +700,26 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
       ws.addEventListener("close", onCloseOrError);
       ws.addEventListener("error", onCloseOrError);
 
+      // Local proxies (e.g. 127.0.0.1:7890) can silently drop idle WebSocket tunnels
+      // without closing the loopback TCP socket. Rotate idle connections proactively
+      // and abort if Slack never sends its initial `hello` frame.
       while (!closed) {
         while (queue.length > 0) {
           const next = queue.shift()!;
           yield* handleSlackEvent(config, next).pipe(Effect.forkIn(deps.scope));
+        }
+        const now = yield* Clock.currentTimeMillis;
+        const missingHello = !sawHello && now - openedAt >= SLACK_SOCKET_HELLO_TIMEOUT_MS;
+        const idleTooLong = now - lastActivityAt >= SLACK_SOCKET_IDLE_ROTATE_MS;
+        const notOpen =
+          ws.readyState === Undici.WebSocket.CLOSING || ws.readyState === Undici.WebSocket.CLOSED;
+        if (missingHello || idleTooLong || notOpen) {
+          closed = true;
+          yield* Effect.try({
+            try: () => ws.close(),
+            catch: (cause) => new SlackBridgeError({ cause }),
+          }).pipe(Effect.ignore);
+          break;
         }
         yield* Effect.callback<void>((resume) => {
           if (closed || queue.length > 0) {
@@ -692,7 +727,8 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
             return;
           }
           notifyQueue = () => resume(Effect.void);
-        });
+        }).pipe(Effect.timeoutOption(Duration.millis(SLACK_SOCKET_CHECK_INTERVAL_MS)));
+        notifyQueue = null;
       }
 
       if (dispatcher) {
@@ -721,7 +757,7 @@ export const runSlackAgentBridgeLoop = (deps: SlackAgentBridgeDeps): Effect.Effe
       }
       loggedDisabled = false;
       yield* connectOnce(config);
-      yield* Effect.sleep(Duration.seconds(5));
+      yield* Effect.sleep(Duration.seconds(1));
     }
   });
 };
