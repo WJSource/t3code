@@ -1130,10 +1130,22 @@ const make = Effect.gen(function* () {
       }
     }
 
+    const fallbackPromptForRule =
+      rule.id === "delegate-accept"
+        ? [
+            "你正在执行 Linear 父单（`!game-system` / `!gameplay`）的 `!accept` 系统级整体验收会话。",
+            "请按以下顺序核验并收口：",
+            "1. 检查该父单下所有子单是否已全部 `Done`（或合理 `Canceled`），是否存在已审批但漏合入集成分支 `integration/<issue_key_lower>` 的子单 MR。",
+            "2. 在本地只读仓核对 `integration/<issue_key_lower>` 最新提交与必需 GitLab CI 是否全绿，核对系统级验收条件与契约是否满足。",
+            "3. 若需要将集成分支合入上级分支（如祖父单集成分支或 `master`），按 `gitlab-merge-request` 规范确认/建立对应 MR 并检查 CI。",
+            "4. 完成后务必调用 `autodev-handoff submit --issue <KEY> --stage !accept --outcome <accepted|changes_requested|need_triage|blocked>` 提交结构化结论。",
+          ].join("\n")
+        : `Execute automation rule ${rule.id} (${rule.name}).`;
+
     const promptBody = yield* Effect.try({
       try: () => readPromptFile(storePaths, action.prompt_file),
       catch: (cause) => new ReceiverOperationError({ cause }),
-    }).pipe(Effect.orElseSucceed(() => `Execute automation rule ${rule.id} (${rule.name}).`));
+    }).pipe(Effect.orElseSucceed(() => fallbackPromptForRule));
 
     const resolvedSkills = resolveActionSkills(action, event.issue?.labels ?? []);
     const skillBlock = buildSkillInjectionBlock(
@@ -1196,6 +1208,12 @@ const make = Effect.gen(function* () {
           outcomes: "resolved_back_to_plan | resolved_back_to_implement | need_human | blocked",
         };
       }
+      if (rule.id === "delegate-accept" || rule.id === "parent-acceptance") {
+        return {
+          stage: "!accept",
+          outcomes: "accepted | changes_requested | need_triage | blocked",
+        };
+      }
       return null;
     })();
     const handoffProtocolBlock = handoffStageForRule
@@ -1208,13 +1226,18 @@ const make = Effect.gen(function* () {
         ].join("\n")
       : null;
     let prefetchBlock: string | null = null;
-    if ((rule.id === "local-review" || rule.id === "delegate-plan") && event.issue) {
+    if (
+      (rule.id === "local-review" ||
+        rule.id === "delegate-accept" ||
+        rule.id === "delegate-plan") &&
+      event.issue
+    ) {
       const secrets = loadSecretsFromDisk(storePaths);
       const linearAuth = event.linearAuth ?? secrets.linear_api_key;
       if (linearAuth) {
         prefetchBlock = yield* Effect.tryPromise({
           try: () =>
-            rule.id === "local-review"
+            rule.id === "local-review" || rule.id === "delegate-accept"
               ? buildReviewPrefetchContext({
                   linearAuth,
                   issueRef: event.issue!.id,
@@ -1388,6 +1411,8 @@ const make = Effect.gen(function* () {
           rule.id === "delegate-implement-art" ||
           rule.id === "delegate-triage" ||
           rule.id === "local-review" ||
+          rule.id === "delegate-accept" ||
+          rule.id === "parent-acceptance" ||
           rule.id === "human-decision-assist");
       const handoffWatcher = shouldWatchHandoff
         ? yield* Effect.gen(function* () {
@@ -1521,6 +1546,7 @@ const make = Effect.gen(function* () {
         "delegate-implement-art": "!implement",
         "local-review": "!review",
         "delegate-triage": "!triage",
+        "delegate-accept": "!accept",
         "parent-acceptance": "!accept",
       };
       const expectedStage = ruleStageMap[rule.id];

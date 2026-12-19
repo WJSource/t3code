@@ -136,6 +136,50 @@ export const loadRulesFromDisk = (paths: RuleStorePaths): ReadonlyArray<Receiver
       // Skip malformed rule file rather than taking down the server.
     }
   }
+  const hasAcceptRule = rules.some(
+    (r) =>
+      r.id === "delegate-accept" ||
+      Boolean(r.trigger.when?.has_labels?.includes("!accept")) ||
+      r.trigger.when?.added_label === "!accept",
+  );
+  if (!hasAcceptRule) {
+    const reviewRule = rules.find(
+      (r) => r.id === "local-review" && r.trigger.source === "linear" && r.action.type === "thread",
+    );
+    if (reviewRule && reviewRule.action.type === "thread") {
+      rules.push({
+        id: "delegate-accept",
+        name: "Linear · 父单整体验收（Accept）",
+        enabled: true,
+        description:
+          "父单（!game-system / !gameplay）所有子单完成后进入 !accept，启动本地整体验收 Thread 核验集成分支与整体验收条件并通过 autodev-handoff 收口。",
+        trigger: {
+          source: "linear",
+          events: ["create", "label_added", "status_changed", "label_removed"],
+          when: {
+            state: ["Todo", "In Progress", "In Review"],
+            has_labels: ["!accept"],
+            not_labels: ["!git-permission-denied"],
+          },
+        },
+        action: {
+          type: "thread",
+          provider: reviewRule.action.provider,
+          model: reviewRule.action.model,
+          ...(reviewRule.action.runtime_mode
+            ? { runtime_mode: reviewRule.action.runtime_mode }
+            : {}),
+          workspace: "readonly_repo",
+          prompt_file: "prompts/local_accept.md",
+          skills: ["review", "gitlab-merge-request"],
+          skill_from_deliver_type: true,
+          timeout_s: reviewRule.action.timeout_s ?? 3600,
+          ...(reviewRule.action.on_failure ? { on_failure: reviewRule.action.on_failure } : {}),
+          auto_set_in_progress: true,
+        },
+      });
+    }
+  }
   return rules;
 };
 

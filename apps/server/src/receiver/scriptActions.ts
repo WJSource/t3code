@@ -1671,6 +1671,9 @@ export const isHandoffStageCompleted = (
   if (ruleId === "delegate-triage") {
     return !latest.labels.includes("!triage");
   }
+  if (ruleId === "delegate-accept" || ruleId === "parent-acceptance") {
+    return !latest.labels.includes("!accept");
+  }
   return false;
 };
 
@@ -1722,6 +1725,9 @@ export const isTimedOutDeliveryAlreadyCompleted = (
   }
   if (ruleId === "delegate-triage") {
     return !latest.labels.includes("!triage");
+  }
+  if (ruleId === "delegate-accept" || ruleId === "parent-acceptance") {
+    return !latest.labels.includes("!accept");
   }
   return false;
 };

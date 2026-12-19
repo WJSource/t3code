@@ -1665,5 +1665,88 @@ action:
         labels: ["!review"],
       }),
     ).toBe(true);
+    expect(
+      isHandoffStageCompleted("delegate-accept", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!game-system", "!accept"],
+      }),
+    ).toBe(false);
+    expect(
+      isHandoffStageCompleted("delegate-accept", {
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!game-system", "!plan"],
+      }),
+    ).toBe(true);
+  });
+
+  it("auto-synthesizes enabled delegate-accept rule for !accept parent issues when missing on disk", () => {
+    const tmpBase = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-receiver-accept-"));
+    try {
+      const paths = resolveRuleStorePaths(tmpBase);
+      ensureRuleStoreDirs(paths);
+      NodeFS.writeFileSync(
+        NodePath.join(paths.rulesDir, "local-review.yaml"),
+        [
+          "id: local-review",
+          "name: Local Review",
+          "enabled: true",
+          "trigger:",
+          "  source: linear",
+          "  events: [create, label_added, status_changed, label_removed]",
+          "  when:",
+          "    state: [Todo, In Progress, In Review]",
+          "    has_labels: ['!review']",
+          "action:",
+          "  type: thread",
+          "  provider: devin-acp",
+          "  model: swe-2-1-medium",
+          "  runtime_mode: full-access",
+          "  workspace: readonly_repo",
+          "  prompt_file: prompts/local_review.md",
+          "  timeout_s: 3600",
+        ].join("\n"),
+        "utf8",
+      );
+
+      const rules = loadRulesFromDisk(paths);
+      const acceptRule = rules.find((r) => r.id === "delegate-accept");
+      expect(acceptRule).toBeDefined();
+      expect(acceptRule?.enabled).toBe(true);
+
+      const issue = {
+        id: "issue-lab-499",
+        identifier: "LAB-499",
+        title: "[三波守线] M2 桌面玩具风战场与基础反馈接入",
+        description: "",
+        url: "https://linear.app/wenjingai/issue/LAB-499",
+        teamKey: "LAB",
+        stateName: "In Progress",
+        stateType: "started",
+        labels: ["!game-system", "!milestone-auto", "!accept"],
+        addedLabel: "!accept",
+      };
+      expect(
+        matchRule(acceptRule!, {
+          source: "linear",
+          eventType: "label_added",
+          idempotencyKey: "lab-499-accept-label",
+          issue,
+          rawPayload: {},
+        }),
+      ).toBe(true);
+      expect(
+        matchRule(acceptRule!, {
+          source: "linear",
+          eventType: "agent_session_created",
+          idempotencyKey: "lab-499-accept-session",
+          issue,
+          rawPayload: {},
+        }),
+      ).toBe(true);
+    } finally {
+      NodeFS.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });
