@@ -806,4 +806,110 @@ describe("Concurrency & progression upgrades", () => {
       ),
     ).toBe(true);
   });
+
+  it("reconciles !review-gate issues waiting on CI without !accepted while still gating manual acceptance", async () => {
+    const dir = makeTempDir();
+    let mergeCalls = 0;
+    const updatedIssues: Array<{
+      id: string;
+      stateName?: string;
+      addLabels?: ReadonlyArray<string>;
+    }> = [];
+
+    const deps: Partial<HandoffEngineDeps> = {
+      fetchIssue: async (_auth, ref) => {
+        if (ref === "LAB-522") {
+          return makeIssueInfo({
+            id: "issue-lab-522",
+            identifier: "LAB-522",
+            labels: ["!game-feature", "!review-gate"],
+          });
+        }
+        const info = makeIssueInfo({
+          id: "issue-lab-521",
+          identifier: "LAB-521",
+          parentId: "issue-lab-494",
+          labels: ["!game-config", "!milestone-auto", "!review-gate"],
+        });
+        return {
+          ...info,
+          comments: [
+            {
+              id: "c-mr-32",
+              body: "MR: http://192.168.0.11/autoai/three-wave-td/merge_requests/32",
+              createdAt: "2026-12-19T01:58:00Z",
+              authorName: "AutoDev",
+            },
+          ],
+        };
+      },
+      updateIssue: async (_auth, id, ops) => {
+        updatedIssues.push({
+          id,
+          ...(ops.stateName ? { stateName: ops.stateName } : {}),
+          ...(ops.addLabels ? { addLabels: ops.addLabels } : {}),
+        });
+        return true;
+      },
+      commentIssue: async () => true,
+      runReviewMerge: async () => {
+        mergeCalls += 1;
+        return { ok: true, summary: "MR !32 merged" };
+      },
+      moveUnblockedDownstream: async () => [],
+      checkParentReadyForAcceptance: async () => ({
+        ready: true,
+        reason: "all_children_done",
+        parentId: "issue-lab-494",
+        parentIdentifier: "LAB-494",
+        parentLabels: ["!gameplay"],
+      }),
+      notifyDingTalk: async () => undefined,
+    };
+
+    const engine = new HandoffStateMachineEngine({ automationsDir: dir, deps });
+    const manualRes = await engine.handleAsyncEvent({
+      event: {
+        source: "linear",
+        eventType: "reconcile",
+        idempotencyKey: "reconcile:LAB-522",
+        issue: makeIssueInfo({
+          id: "issue-lab-522",
+          identifier: "LAB-522",
+          labels: ["!game-feature", "!review-gate"],
+        }).issue,
+        rawPayload: { reconcile: true },
+      },
+      linearAuth: "lin_test",
+      gitlabToken: "gl_test",
+    });
+    expect(manualRes).toBeNull();
+    expect(mergeCalls).toBe(0);
+
+    const ciRes = await engine.handleAsyncEvent({
+      event: {
+        source: "linear",
+        eventType: "reconcile",
+        idempotencyKey: "reconcile:LAB-521",
+        issue: makeIssueInfo({
+          id: "issue-lab-521",
+          identifier: "LAB-521",
+          parentId: "issue-lab-494",
+          labels: ["!game-config", "!milestone-auto", "!review-gate"],
+        }).issue,
+        rawPayload: { reconcile: true },
+      },
+      linearAuth: "lin_test",
+      gitlabToken: "gl_test",
+    });
+    expect(ciRes?.ok).toBe(true);
+    expect(ciRes?.action).toBe("review_gate_auto_completed");
+    expect(mergeCalls).toBe(1);
+    expect(updatedIssues.some((u) => u.id === "issue-lab-521" && u.stateName === "Done")).toBe(
+      true,
+    );
+    expect(
+      updatedIssues.some((u) => u.id === "issue-lab-494" && u.addLabels?.includes("!accept")),
+    ).toBe(true);
+  });
 });

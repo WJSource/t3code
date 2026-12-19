@@ -1273,6 +1273,10 @@ export class HandoffStateMachineEngine {
       event.source === "linear" &&
       Boolean(event.issue?.labels.includes("!review-gate")) &&
       Boolean(event.issue?.labels.includes("!accepted"));
+    const isReviewGateReconcile =
+      event.source === "linear" &&
+      event.eventType === "reconcile" &&
+      Boolean(event.issue?.labels.includes("!review-gate"));
     const isGitLabTerminalPipeline =
       event.source === "gitlab" &&
       event.gitlab?.eventKind === "pipeline" &&
@@ -1287,6 +1291,7 @@ export class HandoffStateMachineEngine {
       (isAcceptedAdded ||
         isReviewGateManualRetrigger ||
         isReviewGateAcceptedSnapshot ||
+        isReviewGateReconcile ||
         isGitLabTerminalPipeline ||
         isGitLabReviewReadyNote) &&
       asyncIssueKey
@@ -1311,7 +1316,8 @@ export class HandoffStateMachineEngine {
           !entry.pendingReview &&
           !isAcceptedAdded &&
           !isReviewGateManualRetrigger &&
-          !isReviewGateAcceptedSnapshot
+          !isReviewGateAcceptedSnapshot &&
+          !isReviewGateReconcile
         ) {
           return null;
         }

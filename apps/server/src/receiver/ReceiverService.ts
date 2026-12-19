@@ -1857,7 +1857,7 @@ const make = Effect.gen(function* () {
         issue,
         rawPayload: { reconcile: true },
       };
-      if (issue.labels.includes("!review-gate") && issue.labels.includes("!accepted")) {
+      if (issue.labels.includes("!review-gate")) {
         const handoffRes = yield* Effect.tryPromise({
           try: () =>
             handoffEngine.handleAsyncEvent({
