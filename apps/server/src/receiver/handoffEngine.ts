@@ -457,7 +457,7 @@ export class HandoffStateMachineEngine {
       const parentId = info.issue.parentId;
       await this.withIssueLock(`parent:${parentId}`, async () => {
         try {
-          const check = await this.deps.checkParentReadyForAcceptance(linearAuth, parentId);
+          const check = await this.deps.checkParentReadyForAcceptance(linearAuth, info.issue.id);
           if (check.ready && check.parentId) {
             const routing = loadDelegateRoutingConfig(this.automationsDir);
             const delegateId = resolveDelegateId(routing, check.parentLabels ?? [], "!accept");
@@ -1316,9 +1316,16 @@ export class HandoffStateMachineEngine {
           return null;
         }
 
-        if (params.gitlabToken && (entry.pendingReview?.payload.mrs?.length ?? 0) > 0) {
+        const hasPendingMr =
+          (entry.pendingReview?.payload.mrs?.length ?? 0) > 0 || hasMentionedMr(info);
+        if (params.gitlabToken && hasPendingMr) {
           const mergeRes = await this.deps.runReviewMerge(
-            { ...event, issue: info.issue, linearAuth },
+            {
+              ...event,
+              eventType: entry.pendingReview ? "handoff_review_approved" : event.eventType,
+              issue: info.issue,
+              linearAuth,
+            },
             {
               linear_api_key: linearAuth,
               gitlab_token: params.gitlabToken,

@@ -1240,10 +1240,11 @@ export const runReviewAutoMerge = async (
   if (issue.stateName === "Blocked" || issue.labels.includes("!git-permission-denied")) {
     return { ok: true, summary: "skipped:blocked_or_permission_denied" };
   }
-  if (!issue.labels.includes("!review")) {
+  const isStructuredHandoffApproval = event.eventType === "handoff_review_approved";
+  if (!issue.labels.includes("!review") && !issue.labels.includes("!review-gate")) {
     return { ok: true, summary: "skipped:not_in_review" };
   }
-  if (!hasLatestReviewApproval(comments)) {
+  if (!isStructuredHandoffApproval && !hasLatestReviewApproval(comments)) {
     return { ok: true, summary: "waiting:no_approve_comment" };
   }
   if (requiresManualAcceptance(issue)) {

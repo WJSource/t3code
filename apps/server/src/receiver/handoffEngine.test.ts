@@ -720,6 +720,7 @@ describe("Concurrency & progression upgrades", () => {
       readonly delegateId?: string | null;
     }> = [];
     let mergeCalls = 0;
+    const parentCheckChildRefs: Array<string> = [];
 
     const deps: Partial<HandoffEngineDeps> = {
       fetchIssue: async (_auth, ref) => {
@@ -733,6 +734,7 @@ describe("Concurrency & progression upgrades", () => {
         const info = makeIssueInfo({
           id: "issue-lab-517",
           identifier: "LAB-517",
+          parentId: "issue-lab-499",
           labels: ["!game-feature", "!review", "!milestone-auto"],
         });
         return {
@@ -762,7 +764,16 @@ describe("Concurrency & progression upgrades", () => {
         return { ok: true, summary: "MR #28 merged" };
       },
       moveUnblockedDownstream: async () => ["LAB-519"],
-      checkParentReadyForAcceptance: async () => ({ ready: false, reason: "not_ready" }),
+      checkParentReadyForAcceptance: async (_auth, childRef) => {
+        parentCheckChildRefs.push(childRef);
+        return {
+          ready: true,
+          reason: "all_children_done",
+          parentId: "issue-lab-499",
+          parentIdentifier: "LAB-499",
+          parentLabels: ["!game-system", "!milestone-auto"],
+        };
+      },
       notifyDingTalk: async () => undefined,
     };
 
@@ -786,6 +797,13 @@ describe("Concurrency & progression upgrades", () => {
     expect(res.ok).toBe(true);
     expect(res.action).toBe("review_merged_done");
     expect(mergeCalls).toBe(1);
+    expect(parentCheckChildRefs).toEqual(["issue-lab-517"]);
     expect(updatedIssues.some((u) => u.id === "issue-lab-519" && Boolean(u.delegateId))).toBe(true);
+    expect(
+      updatedIssues.some(
+        (u) =>
+          u.id === "issue-lab-499" && u.addLabels?.includes("!accept") && Boolean(u.delegateId),
+      ),
+    ).toBe(true);
   });
 });
